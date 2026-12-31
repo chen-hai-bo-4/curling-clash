@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Curling Clash V2 · 冰壶对决</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="app">
+<header id="topbar">
+<div class="brand">
+<div class="brand-stone"><span></span></div>
+<div class="brand-text">
+<div class="brand-title">CURLING CLASH <em>V2</em></div>
+<div class="brand-sub">冰壶对决 · MAKE.FUN</div>
+</div>
+</div>
+
+<div id="scoreboardWrap">
+<table id="scoreboard">
+<thead id="sbHead"></thead>
+<tbody id="sbBody"></tbody>
+</table>
+</div>
+
+<div class="top-actions">
+<button id="speedBtn" class="icon-btn wide-btn" title="切换倍速 (F)">1x</button>
+<button id="soundBtn" class="icon-btn" title="音效开关 (M)"></button>
+<button id="helpBtn" class="icon-btn" title="玩法与操作 (H)">?</button>
+<button id="restartTopBtn" class="icon-btn" title="重新开始本场">
+<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
+</button>
+</div>
+</header>
+
+<main id="mainArea">
+<aside id="controlPanel">
+<div class="panel-card turn-card">
+<div class="row-between">
+<span id="turnBadge" class="badge red">你的回合</span>
+<span id="hammerBadge" class="badge hammer">后手 HAMMER</span>
+</div>
+<div class="end-line"><span id="endLabel">第 1 / 4 局</span><span id="throwCountLabel">第 1 / 12 壶</span></div>
+<div class="rocks-row"><span class="dot red-dot"></span><div id="rocksRed" class="pips"></div></div>
+<div class="rocks-row"><span class="dot yellow-dot"></span><div id="rocksYellow" class="pips"></div></div>
+<div id="fgzBadge" class="fgz-badge">自由防守区保护中</div>
+</div>
+
+<div class="panel-card">
+<div class="card-title">旋转 / Curl <span class="key-hint">A S D / 1 2 3</span></div>
+<div class="spin-group">
+<button class="spin-btn" data-spin="-1"><span class="spin-ico">⟲</span>左旋</button>
+<button class="spin-btn active" data-spin="0"><span class="spin-ico">•</span>直球</button>
+<button class="spin-btn" data-spin="1"><span class="spin-ico">⟳</span>右旋</button>
+</div>
+<div id="spinHint" class="hint-text">直球滑行 · 稳定碰撞走位</div>
+</div>
+
+<div class="panel-card">
+<div class="card-title">力度 / Weight <span id="powerPct" class="value-pill">66%</span></div>
+<div id="powerTrackWrap">
+<input type="range" id="powerSlider" min="0" max="1000" value="660" aria-label="投壶力度">
+<div id="powerMarks">
+<span class="pmark" id="pmHog"><i></i>掷线</span>
+<span class="pmark" id="pmTee"><i></i>圆心</span>
+<span class="pmark" id="pmBack"><i></i>底线</span>
+</div>
+</div>
+<div id="powerName" class="weight-name">进营力度 Draw</div>
+<div class="preset-grid">
+<button class="preset-btn" data-preset="0">占位</button>
+<button class="preset-btn active" data-preset="1">进营</button>
+<button class="preset-btn" data-preset="2">轻击</button>
+<button class="preset-btn" data-preset="3">击打</button>
+<button class="preset-btn" data-preset="4">猛击</button>
+</div>
+<div id="presetDesc" class="hint-text">精准滑向圆心附近</div>
+</div>
+
+<button id="throwBtn" class="primary-btn throw-btn">投出冰壶 <span class="btn-key">Enter</span></button>
+
+<div class="panel-card sweep-card">
+<div class="card-title">扫冰 / Sweep <span class="key-hint">SPACE</span></div>
+<button id="sweepBtn" class="sweep-btn">按住扫冰 (SPACE)</button>
+<div id="sweepState" class="hint-text">扫冰减摩提速，让壶滑得更远</div>
+</div>
+
+<div id="aimTip" class="control-footer">鼠标指向冰面瞄准 · 点击锁定 · ←/→ 微调方向</div>
+</aside>
+
+<section id="stage">
+<canvas id="gameCanvas"></canvas>
+
+<div id="stageOverlayTop">
+<div class="cam-pills">
+<button class="cam-btn active" data-cam="panorama">冰道全景</button>
+<button class="cam-btn" data-cam="follow">跟随镜头</button>
+<button class="cam-btn" data-cam="house">大本营视角</button>
+<button id="zoomOutBtn" class="cam-mini" title="缩小">−</button>
+<button id="zoomInBtn" class="cam-mini" title="放大">+</button>
+<button id="zoomResetBtn" class="cam-mini" title="重置缩放">1:1</button>
+<button id="previewToggleBtn" class="cam-btn active" title="显示/隐藏预测轨迹">预测线</button>
+</div>
+<div id="statusPill" class="status-pill">瞄准 · 选旋转 · 定力度 · 投壶</div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<div id="legendCard" class="stage-card">
+<div class="sc-title">冰道图例</div>
+<div class="lg-item"><span class="lg-ring blue"></span>12ft / 8ft 蓝白圈</div>
+<div class="lg-item"><span class="lg-ring red"></span>4ft 红圈 / 白圆心</div>
+<div class="lg-item"><span class="lg-bar red-line"></span>掷线与底线</div>
+<div class="lg-item"><span class="lg-ring gold"></span>当前得分壶高亮</div>
+<div class="lg-item"><span class="lg-bar cyan-line"></span>预测弧线轨迹</div>
+</div>
+
+<div id="telemetryCard" class="stage-card">
+<div class="sc-title">投壶数据</div>
+<div class="tm-row"><span>瞄准偏角</span><b id="tmAngle">0.0°</b></div>
+<div class="tm-row"><span>预计侧移</span><b id="tmCurl">0.00 m</b></div>
+<div class="tm-row"><span>落点距T线</span><b id="tmDist">—</b></div>
+<div class="tm-note">慢球末段侧拐更明显<br>扫冰可延长滑行约 2m</div>
+</div>
+
+<div id="menuOverlay" class="overlay show">
+<div class="modal menu-modal">
+<div class="menu-eyebrow">MAKE.FUN · BEST CURLING GAME</div>
+<h1 class="menu-title">CURLING CLASH <span>V2</span></h1>
+<p class="menu-subtitle">冰壶对决 · 旋转弧线 · 扫冰博弈 · 智能对手</p>
+
+<div class="settings-grid">
+<div class="setting-item">
+<label>比赛局数 Ends</label>
+<div class="seg-group" data-setting="ends">
+<button data-val="2">2 局速战</button>
+<button data-val="4" class="active">4 局标准</button>
+<button data-val="8">8 局经典</button>
+</div>
+</div>
+<div class="setting-item">
+<label>每队壶数 Rocks</label>
+<div class="seg-group" data-setting="rocksPerTeam">
+<button data-val="4">4 壶</button>
+<button data-val="6" class="active">6 壶</button>
+<button data-val="8">8 壶</button>
+</div>
+</div>
+<div class="setting-item">
+<label>AI 难度 Opponent</label>
+<div class="seg-group" data-setting="difficulty">
+<button data-val="easy">新秀</button>
+<button data-val="normal" class="active">职业</button>
+<button data-val="hard">大师</button>
+</div>
+</div>
+<div class="setting-item">
+<label>首局后手权 Hammer</label>
+<div class="seg-group" data-setting="firstHammer">
+<button data-val="0" class="active">我方后手</button>
+<button data-val="1">AI 后手</button>
+</div>
+</div>
+</div>
+
+<div class="menu-rules-brief">
+<div><b>瞄准</b> 鼠标指向冰道或右侧特写，弧线预览实时跟随</div>
+<div><b>旋转</b> 左旋向左拐、右旋向右拐，慢球末段弧线更大</div>
+<div><b>扫冰</b> 投壶后按住空格 / 鼠标 / 扫冰键减摩提速</div>
+<div><b>后手</b> 拥有后手一方最后投壶；得分方下局交出后手</div>
+</div>
+
+<div class="menu-actions">
+<button id="startBtn" class="primary-btn big-btn">开始比赛 · PLAY</button>
+<button id="menuRulesBtn" class="secondary-btn">玩法规则</button>
+</div>
+</div>
+</div>
+
+<div id="endOverlay" class="overlay">
+<div class="modal end-modal">
+<div id="endSummaryEyebrow" class="menu-eyebrow">END COMPLETE</div>
+<h2 id="endSummaryTitle">第 1 局结束</h2>
+<div class="end-summary-body">
+<canvas id="endCanvas" width="240" height="240"></canvas>
+<div class="end-summary-info">
+<div id="endScoreLine" class="end-score-line">红队得 2 分</div>
+<p id="endDetailLine" class="end-detail"></p>
+<div class="end-totals-box">
+<div><span class="red-text">红队 (你)</span><strong id="endTotRed">0</strong></div>
+<div><span class="yellow-text">黄队 (AI)</span><strong id="endTotYellow">0</strong></div>
+</div>
+<div id="endHammerInfo" class="hammer-info"></div>
+</div>
+</div>
+<button id="nextEndBtn" class="primary-btn big-btn">进入下一局 →</button>
+</div>
+</div>
+
+<div id="matchOverlay" class="overlay">
+<div class="modal match-modal">
+<div id="matchTrophy" class="match-trophy"></div>
+<h2 id="matchTitle">比赛结束</h2>
+<div id="matchFinalScore" class="match-final-score">0 : 0</div>
+<div class="final-table-wrap"><table id="finalTable"></table></div>
+<div id="matchStats" class="stats-grid"></div>
+<div class="menu-actions">
+<button id="rematchBtn" class="primary-btn big-btn">再来一局</button>
+<button id="backMenuBtn" class="secondary-btn">返回主菜单</button>
+</div>
+</div>
+</div>
+
+<div id="rulesOverlay" class="overlay top-z">
+<div class="modal rules-modal">
+<div class="rules-head">
+<h2>冰壶规则与操作指南</h2>
+<button id="closeRulesBtn" class="icon-btn">✕</button>
+</div>
+<div class="rules-columns">
+<div>
+<h3>核心规则</h3>
+<ul>
+<li><b>投壶顺序：</b>拥有后手权 (Hammer) 的一方最后投壶，双方交替投壶直到用完本局壶数。</li>
+<li><b>有效冰壶：</b>投掷壶必须完全越过靠近大本营的红色掷线 (Hog Line)，除非途中碰撞了其他冰壶；越过底线或碰到边线的壶立即移出。</li>
+<li><b>计分：</b>局末最靠近圆心的队伍得分；每有一颗比对方最近壶更靠近圆心的大本营内冰壶得 1 分（压线擦到 12ft 外圈也算）。</li>
+<li><b>后手轮换：</b>得分方下局交出后手权；空局后手保持不变。常规局数打平自动进入加赛局 (Extra End)。</li>
+<li><b>自由防守区 (FGZ)：</b>前 4 壶（8 壶制前 5 壶）内，不得把对方在掷线与大本营间保护区的占位壶击出界外，否则本壶无效并恢复原位。</li>
+</ul>
+<h3>物理与战术</h3>
+<ul>
+<li>旋转让冰壶在减速末段横向拐弯：左旋向左、右旋向右；快速击打几乎不拐。</li>
+<li>扫冰可减少约 12% 摩擦（可让壶多滑约 2 米）并略微减小弧线，适合救短壶。</li>
+</ul>
+</div>
+<div>
+<h3>操作方式</h3>
+<table class="controls-table">
+<tr><td>瞄准</td><td>鼠标指向冰道或右侧 House 特写</td></tr>
+<tr><td>微调方向</td><td>← / → 方向键</td></tr>
+<tr><td>旋转选择</td><td>A 左旋 · S 直球 · D 右旋（或 1/2/3）</td></tr>
+<tr><td>力度设定</td><td>滑块 / 五个预设档位 / ↑ ↓ 微调</td></tr>
+<tr><td>蓄力投掷</td><td>按住空格或长按冰面蓄力，松开投出；也可点“投出冰壶”按钮</td></tr>
+<tr><td>扫冰</td><td>滑行时按住 空格 / 鼠标左键 / 扫冰按钮，或快速左右晃动鼠标</td></tr>
+<tr><td>视角 / 缩放</td><td>V 切换视角，滚轮缩放，舞台上方切换全景 / 跟随 / 特写</td></tr>
+<tr><td>倍速 / 音效</td><td>F 切换 1x / 2x / 3x 倍速，M 开关音效</td></tr>
+</table>
+</div>
+</div>
+</div>
+</div>
+</section>
+
+<aside id="broadcastPanel">
+<div class="bcast-card house-card">
+<div class="bcast-head">
+<span class="live-dot"></span> HOUSE CAM · 特写
+<span class="click-tip">点击/悬停瞄准</span>
+</div>
+<div class="house-canvas-wrap"><canvas id="houseCanvas"></canvas></div>
+<div class="measure-bars">
+<div class="measure-row">
+<span class="m-label red-text">红最近</span>
+<div class="m-bar-bg"><div id="mBarRed" class="m-bar red-bar"></div></div>
+<span id="mValRed" class="m-val">—</span>
+</div>
+<div class="measure-row">
+<span class="m-label yellow-text">黄最近</span>
+<div class="m-bar-bg"><div id="mBarYellow" class="m-bar yellow-bar"></div></div>
+<span id="mValYellow" class="m-val">—</span>
+</div>
+</div>
+<div id="liveScoreTip" class="live-score-tip">大本营内暂无冰壶</div>
+</div>
+
+<div class="bcast-card tip-card">
+<div class="bcast-head">战术建议 <span class="key-hint">局势分析</span></div>
+<div id="strategyTip" class="strategy-tip">开局可用「进营」直取圆心，或「占位」构筑防线。</div>
+</div>
+
+<div class="bcast-card feed-card">
+<div class="bcast-head">比赛实况 <span class="key-hint">LIVE FEED</span></div>
+<ul id="feedList"></ul>
+</div>
+</aside>
+</main>
+</div>
+
+<script src="js/config.js"></script>
+<script src="js/utils.js"></script>
+<script src="js/score.js"></script>
+<script src="js/physics.js"></script>
+<script src="js/ai.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/input.js"></script>
+<script src="js/render.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
