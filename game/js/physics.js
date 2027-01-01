@@ -1,270 +1,206 @@
+/* ============================================================
+ * Curling Clash V3 — physics.js
+ * 冰壶物理：摩擦衰减、旋转弧线(curl)、扫冰、壶体碰撞、出界判定
+ * 纯函数 + 全局命名空间，无外部依赖，可离线运行
+ * ============================================================ */
 (function () {
-'use strict';
-const CC = (window.CC = window.CC || {});
-const C = CC.C;
- let distTable = []; // [{ v, d }] sorted by v ascending, d ascending
- function fricAt(v) {
-return C.FRIC_BASE + C.FRIC_LOW / (v + C.FRIC_VK);
-}
- const leadCache = new Map();
-// Exact lateral drift at a given power for spin=+1 on empty ice (cached, used to pre-compensate aim)
-  function curlLeadForPower(power) {
-const key = Math.round(CC.utils.clamp(power, 0, 1) * 40) / 40; // 2.5% buckets
-    if (leadCache.has(key)) return leadCache.get(key);
-const s = simulate([], { team: 0, angle: 0, power: key, spin: 1 }, { dt: 1 / 60, maxTime: 42, recordPath: false });
-const val = s.thrown.active ? Math.min(3, Math.abs(s.thrown.x)) : 1.4;
-leadCache.set(key, val);
-return val;
-}
- function buildTables() {
-distTable = [];
-const dt = C.DT;
-for (let v0 = 0.04; v0 <= 8.6; v0 += 0.005) {
-let v = v0, x = 0;
-while (v > C.STOP_SPEED) {
-v = Math.max(0, v - fricAt(v) * dt);
-x += v * dt;
-}
-distTable.push({ v: v0, d: x });
-}
-}
- function speedForDistance(d) {
-if (!distTable.length) buildTables();
-d = Math.max(0, d);
-let lo = 0, hi = distTable.length - 1;
-if (d >= distTable[hi].d) return distTable[hi].v;
-while (lo < hi - 1) {
-const mid = (lo + hi) >> 1;
-if (distTable[mid].d < d) lo = mid; else hi = mid;
-}
-const a = distTable[lo], b = distTable[hi];
-const t = (d - a.d) / Math.max(1e-9, b.d - a.d);
-return a.v + (b.v - a.v) * t;
-}
- function distanceForSpeed(v) {
-if (!distTable.length) buildTables();
-if (v <= distTable[0].v) return 0;
-const last = distTable[distTable.length - 1];
-if (v >= last.v) return last.d;
-const f = (v - 0.04) / 0.005;
-const i = Math.min(distTable.length - 2, Math.max(0, Math.floor(f)));
-const t = (v - distTable[i].v) / (distTable[i + 1].v - distTable[i].v);
-return distTable[i].d + (distTable[i + 1].d - distTable[i].d) * t;
-}
+  'use strict';
 
-// Power 0..1 -> travel distance from release line -> release speed
-  function powerToSpeed(power) {
-const d = C.MIN_TRAVEL + CC.utils.clamp(power, 0, 1) * (C.MAX_TRAVEL - C.MIN_TRAVEL);
-return speedForDistance(d);
-}
- function powerForStopY(y) {
-const d = y - C.RELEASE_Y;
-const p = (d - C.MIN_TRAVEL) / (C.MAX_TRAVEL - C.MIN_TRAVEL);
-return CC.utils.clamp(p, 0, 1);
-}
+  // ---- 场地常量（米制，俯视，y 轴指向对方大本营）----
+  const C = {
+    RINK_W: 4.42,            // 冰道宽
+    RINK_END_Y: 38.2,        // 远端界
+    RELEASE_X: 0,
+    RELEASE_Y: 2.0,          // 出手点
+    NEAR_HOG: 6.4,           // 近端前卫线
+    FAR_HOG: 27.9,           // 远端前卫线（未过线壶出局）
+    TEE_X: 0,
+    TEE_Y: 33.7,             // 圆心（button）
+    BACK_LINE: 35.53,        // 后卫线
+    HOUSE_R: 1.83,           // 大本营 12ft 半径
+    STONE_R: 0.145,          // 壶半径
+    G: 9.81,
+    MU: 0.0108,              // 冰面摩擦系数
+    SWEEP_MU: 0.72,          // 扫冰时摩擦倍率
+    SWEEP_CURL: 0.45,        // 扫冰时弧线倍率
+    CURL_BASE: 0.011,          // 弧线基础侧向加速度
+    V_MAX: 3.75,             // 满蓄力初速
+    RESTITUTION: 0.82,       // 碰撞恢复系数
+    STOP_V: 0.035,           // 停壶速度阈值
+    FGZ_STONES: 5,           // 自由防守区保护壶数
+    STONES_PER_TEAM: 4,      // 每队每局壶数（共8壶，节奏紧凑）
+  };
 
-// Angle from hack (x=0, y=HACK_Y) toward a world target point
-  function angleForTarget(tx, ty) {
-const a = Math.atan2(tx, ty - C.HACK_Y);
-return CC.utils.clamp(a, -C.MAX_ANGLE, C.MAX_ANGLE);
-}
- function releaseXForAngle(angle) {
-return (C.RELEASE_Y - C.HACK_Y) * Math.tan(angle);
-}
- function makeStone(props) {
-return {
-id: props.id, team: props.team, num: props.num || 1, x: props.x, y: props.y, vx: props.vx || 0, vy: props.vy || 0, spin: props.spin || 0, rotEnergy: props.rotEnergy !== undefined ? props.rotEnergy : (Math.abs(props.spin || 0) > 0 ? 1 : 0), rotAngle: props.rotAngle || 0, active: props.active !== false, outReason: props.outReason || null, hasHit: !!props.hasHit, throwing: !!props.throwing };
-}
- function cloneStone(s) {
-return {
-id: s.id, team: s.team, num: s.num, x: s.x, y: s.y, vx: s.vx, vy: s.vy, spin: s.spin, rotEnergy: s.rotEnergy, rotAngle: s.rotAngle, active: s.active, outReason: s.outReason, hasHit: s.hasHit, throwing: s.throwing };
-}
- function cloneBoard(stones) {
-const out = [];
-for (const s of stones) if (s.active !== false) out.push(cloneStone(s));
-return out;
-}
- function isMoving(s) {
-return s.vx !== 0 || s.vy !== 0;
-}
- function allStopped(stones) {
-for (const s of stones) {
-if (s.active !== false && (s.vx !== 0 || s.vy !== 0)) return false;
-}
-return true;
-}
- /**
-   * Advance stone simulation by one fixed step dt.
-   * opts: { sweepSet?: Set<number>, events?: Array, collectEvents?: boolean }
-   */ function stepStones(stones, dt, opts) {
-opts = opts || {};
-const sweepSet = opts.sweepSet || null;
-const events = opts.events || null;
-const n = stones.length;
-const R2 = C.STONE_R * 2;
-const rotDecay = Math.exp(-C.ROT_DECAY * dt);
+  let _id = 0;
+  function makeStone(x, y, team) {
+    return {
+      id: _id++, x, y, vx: 0, vy: 0,
+      curl: 0,               // -1 左旋 ~ +1 右旋
+      team,                  // 0 红 1 黄
+      active: true,          // 仍在场内
+      moving: false,
+      flash: 0,              // 受击闪光（渲染用）
+    };
+  }
 
-// 1. Integrate free motion
-    for (let i = 0; i < n; i++) {
-const s = stones[i];
-if (s.active === false) continue;
-const speed = Math.hypot(s.vx, s.vy);
-if (speed <= C.STOP_SPEED) {
-s.vx = 0; s.vy = 0;
-s.rotAngle += s.spin * 1.6 * s.rotEnergy * dt;
-s.rotEnergy *= rotDecay;
-continue;
-}
-const sw = sweepSet && sweepSet.has(s.id);
-const a = fricAt(speed) * (sw ? C.SWEEP_FRIC_MULT : 1);
-let ns = speed - a * dt;
-if (ns < C.STOP_SPEED) ns = 0;
- if (s.spin !== 0 && ns > 0) {
-const theta = Math.atan2(s.vx, s.vy);
-const turn = (C.CURL_K * s.spin * (0.35 + 0.65 * s.rotEnergy)) / (speed + C.CURL_VK) * (sw ? C.SWEEP_CURL_MULT : 1);
-const th = theta + turn * dt;
-s.vx = ns * Math.sin(th);
-s.vy = ns * Math.cos(th);
-} else if (ns === 0) {
-s.vx = 0; s.vy = 0;
-} else {
-s.vx = (s.vx / speed) * ns;
-s.vy = (s.vy / speed) * ns;
-}
- s.x += s.vx * dt;
-s.y += s.vy * dt;
-s.rotAngle += s.spin * 1.9 * (0.2 + 0.8 * s.rotEnergy) * dt;
-s.rotEnergy *= rotDecay;
-}
+  function cloneStones(stones) {
+    return stones.map(s => Object.assign({}, s));
+  }
 
-// 2. Pairwise elastic collisions + overlap correction
-    for (let iter = 0; iter < 2; iter++) {
-for (let i = 0; i < n; i++) {
-const a = stones[i];
-if (a.active === false) continue;
-for (let j = i + 1; j < n; j++) {
-const b = stones[j];
-if (b.active === false) continue;
-const dx = b.x - a.x, dy = b.y - a.y;
-if (Math.abs(dx) >= R2 || Math.abs(dy) >= R2) continue;
-const d2 = dx * dx + dy * dy;
-if (d2 >= R2 * R2 || d2 < 1e-12) continue;
-const d = Math.sqrt(d2);
-const nx = dx / d, ny = dy / d;
+  /* 单步积分一颗壶 */
+  function integrate(s, dt, sweeping) {
+    const sp = Math.hypot(s.vx, s.vy);
+    if (sp < C.STOP_V) { s.vx = 0; s.vy = 0; s.moving = false; return; }
+    s.moving = true;
 
-// Positional separation (does not create velocity on resting stones)
-          const overlap = (R2 - d) * 0.5;
-a.x -= nx * overlap; a.y -= ny * overlap;
-b.x += nx * overlap; b.y += ny * overlap;
- const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
-const vn = rvx * nx + rvy * ny;
-if (vn < 0) {
-const imp = (-(1 + C.RESTITUTION) * vn) / 2;
-a.vx -= imp * nx; a.vy -= imp * ny;
-b.vx += imp * nx; b.vy += imp * ny;
+    const mu = C.MU * (sweeping ? C.SWEEP_MU : 1);
+    const dec = mu * C.G;
+    const nsp = Math.max(0, sp - dec * dt);
+    const k = nsp / sp;
+    s.vx *= k; s.vy *= k;
 
-// Tangential friction transfer
-            const tx = -ny, ty = nx;
-const vt = rvx * tx + rvy * ty;
-const jt = -vt * C.TANGENT_FRICTION;
-a.vx -= jt * tx; a.vy -= jt * ty;
-b.vx += jt * tx; b.vy += jt * ty;
+    // 弧线：侧向加速度随速度降低而增大（真实冰壶特性）
+    const curlK = C.CURL_BASE * (sweeping ? C.SWEEP_CURL : 1);
+    const lat = s.curl * curlK * (0.55 + 1.5 * Math.exp(-nsp / 1.35));
+    // 侧向垂直于运动方向
+    const nx = s.vy / sp, ny = -s.vx / sp; // 单位法向（运动方向右侧为正）
+    s.vx += nx * lat * dt;
+    s.vy += ny * lat * dt;
 
-// Slight spin knock changes visual rotation energy
-            a.rotEnergy = Math.min(1, a.rotEnergy + Math.abs(jt) * 0.4);
-b.rotEnergy = Math.min(1, b.rotEnergy + Math.abs(jt) * 0.4);
-b.rotAngle += (a.spin - b.spin) * 0.08;
- a.hasHit = true; b.hasHit = true;
-if (iter === 0 && events && -vn > 0.06) {
-events.push({ type: 'hit', x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5, speed: -vn, aId: a.id, bId: b.id, teamA: a.team, teamB: b.team });
-}
-}
-}
-}
-}
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+  }
 
-// 3. Boundary removal & velocity clamping
-    for (let i = 0; i < n; i++) {
-const s = stones[i];
-if (s.active === false) continue;
-if (Math.abs(s.vx) < C.STOP_SPEED * 0.5 && Math.abs(s.vy) < C.STOP_SPEED * 0.5) { s.vx = 0; s.vy = 0; }
- if (Math.abs(s.x) + C.STONE_R >= C.HALF_W) {
-s.active = false; s.outReason = 'side'; s.vx = 0; s.vy = 0;
-if (events) events.push({ type: 'out', reason: 'side', x: s.x, y: s.y, team: s.team, id: s.id });
-} else if (s.y - C.STONE_R > C.BACK_Y) {
-s.active = false; s.outReason = 'back'; s.vx = 0; s.vy = 0;
-if (events) events.push({ type: 'out', reason: 'back', x: s.x, y: s.y, team: s.team, id: s.id });
-}
-}
-}
+  /* 圆-圆弹性碰撞（等质量），返回碰撞事件 */
+  function collide(a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const d = Math.hypot(dx, dy), min = C.STONE_R * 2;
+    if (d >= min || d === 0) return null;
+    const nx = dx / d, ny = dy / d;
+    // 分离重叠
+    const overlap = (min - d) / 2;
+    a.x -= nx * overlap; a.y -= ny * overlap;
+    b.x += nx * overlap; b.y += ny * overlap;
+    // 法向速度交换（等质量弹性，含恢复系数）
+    const vaN = a.vx * nx + a.vy * ny;
+    const vbN = b.vx * nx + b.vy * ny;
+    const vaT = -a.vx * ny + a.vy * nx;
+    const vbT = -b.vx * ny + b.vy * nx;
+    const e = C.RESTITUTION;
+    const vaN2 = ((1 - e) / 2) * vaN + ((1 + e) / 2) * vbN;
+    const vbN2 = ((1 + e) / 2) * vaN + ((1 - e) / 2) * vbN;
+    a.vx = vaN2 * nx - vaT * ny; a.vy = vaN2 * ny + vaT * nx;
+    b.vx = vbN2 * nx - vbT * ny; b.vy = vbN2 * ny + vbT * nx;
+    // 碰撞磨损旋转
+    a.curl *= 0.85; b.curl *= 0.85;
+    const impact = Math.abs(vaN - vbN);
+    if (impact > 0.15) { a.flash = 1; b.flash = 1; }
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, impact };
+  }
 
-// Apply hog-line rule to a delivered stone at rest
-  function applyHogRule(thrown) {
-if (thrown && thrown.active && !thrown.hasHit && thrown.y - C.STONE_R < C.HOG_Y) {
-thrown.active = false;
-thrown.outReason = 'hog';
-thrown.vx = 0; thrown.vy = 0;
-return true;
-}
-return false;
-}
- /**
-   * Full deterministic forward simulation of one delivered stone on a cloned board.
-   * throwSpec: { team, num, angle, power (or speed), spin, id }
-   * opts: { dt, maxTime, sampleStep, sweepUntilY, recordPath }
-   */ function simulate(board, throwSpec, opts) {
-opts = opts || {};
-const dt = opts.dt || 1 / 60;
-const maxTime = opts.maxTime || 42;
-const stones = cloneBoard(board);
-const angle = throwSpec.angle || 0;
-const speed = throwSpec.speed !== undefined ? throwSpec.speed : powerToSpeed(throwSpec.power || 0);
-const thrown = makeStone({
-id: throwSpec.id !== undefined ? throwSpec.id : 90000, team: throwSpec.team, num: throwSpec.num || 1, x: releaseXForAngle(angle), y: C.RELEASE_Y, vx: speed * Math.sin(angle), vy: speed * Math.cos(angle), spin: throwSpec.spin || 0, throwing: true });
-stones.push(thrown);
- const path = opts.recordPath === false ? null : [{ x: thrown.x, y: thrown.y, post: false }];
-const events = [];
-const sweepSet = new Set();
-const sampleStep = opts.sampleStep || 4;
-let firstHitT = -1, firstHitId = null;
-let t = 0, step = 0;
-const sweepUntilY = opts.sweepUntilY !== undefined ? opts.sweepUntilY : -Infinity;
- while (t < maxTime) {
-sweepSet.clear();
-if (thrown.active && thrown.y < sweepUntilY) sweepSet.add(thrown.id);
- events.length = 0;
-stepStones(stones, dt, { sweepSet, events });
-t += dt; step++;
- if (path && step % sampleStep === 0) {
-if (thrown.active) path.push({ x: thrown.x, y: thrown.y, post: firstHitT >= 0 });
-else path.push({ x: thrown.x, y: thrown.y, post: true });
-}
-for (const e of events) {
-if (e.type === 'hit' && firstHitT < 0 && (e.aId === thrown.id || e.bId === thrown.id)) {
-firstHitT = t;
-firstHitId = e.aId === thrown.id ? e.bId : e.aId;
-// Mark latest path point and future points as post-collision
-          if (path && path.length) path[path.length - 1].post = true;
-if (path) path._hitIndex = path.length - 1;
-}
-}
-if (allStopped(stones)) break;
-}
- const hogged = applyHogRule(thrown);
-if (hogged) events.push({ type: 'out', reason: 'hog', x: thrown.x, y: thrown.y, team: thrown.team, id: thrown.id });
-if (path && (!path.length || path[path.length - 1].x !== thrown.x || path[path.length - 1].y !== thrown.y)) {
-path.push({ x: thrown.x, y: thrown.y, post: true });
-}
+  /* 出界 / 失效判定 */
+  function checkBounds(s) {
+    if (!s.active) return;
+    if (Math.abs(s.x) > C.RINK_W / 2 - 0.02) { s.active = false; return; }
+    if (s.y > C.BACK_LINE + C.STONE_R) { s.active = false; return; }
+    if (s.y < C.RELEASE_Y - 2.5) { s.active = false; return; }
+    // 停壶未过远端前卫线 → 出局
+    if (!s.moving && s.y < C.FAR_HOG && s.thrown) s.active = false;
+  }
 
-// Find first opponent/stone hit summary for preview ghost target
-    let hitInfo = null;
-if (firstHitT >= 0) {
-// Identify which stone was struck first during simulation is approximated via path._hitId if recorded
-      hitInfo = { time: firstHitT, index: path ? (path._hitIndex || 0) : 0 };
-}
- return { stones, thrown, path, events, time: t, hogged, hitTime: firstHitT, firstHitId };
-}
- buildTables();
- CC.physics = {
-buildTables, fricAt, speedForDistance, distanceForSpeed, powerToSpeed, powerForStopY, angleForTarget, releaseXForAngle, makeStone, cloneStone, cloneBoard, isMoving, allStopped, stepStones, applyHogRule, simulate, curlLeadForPower };
+  /**
+   * 推进一步物理世界
+   * state: { stones, sweeping }
+   * dt: 秒（内部子步进保证碰撞稳定）
+   * 返回 { hits: [...], anyMoving }
+   */
+  function step(state, dt) {
+    // 自适应子步：单步不超过 8ms，防止高速下穿透
+    const SUB = Math.min(32, Math.max(2, Math.ceil(dt / 0.008)));
+    const h = dt / SUB;
+    const hits = [];
+    for (let k = 0; k < SUB; k++) {
+      for (const s of state.stones) {
+        if (!s.active) continue;
+        integrate(s, h, state.sweeping && s.moving);
+        checkBounds(s);
+      }
+      const list = state.stones;
+      for (let i = 0; i < list.length; i++) {
+        if (!list[i].active) continue;
+        for (let j = i + 1; j < list.length; j++) {
+          if (!list[j].active) continue;
+          const hit = collide(list[i], list[j]);
+          if (hit) hits.push(hit);
+        }
+      }
+    }
+    let anyMoving = false;
+    for (const s of state.stones) {
+      if (s.flash > 0) s.flash = Math.max(0, s.flash - dt * 3);
+      if (s.active && s.moving) anyMoving = true;
+    }
+    return { hits, anyMoving };
+  }
+
+  /**
+   * 离线模拟一次投掷（用于 AI 蒙特卡洛 & 预测弧线）
+   * 轻量积分：1/60s 单步 + 单轮碰撞，速度优先，精度足够预测/决策
+   */
+  function simulate(params, stones, team) {
+    const sim = cloneStones(stones.filter(s => s.active));
+    const s = makeStone(C.RELEASE_X, C.RELEASE_Y, team);
+    const v = C.V_MAX * (0.35 + 0.65 * params.power); // 最低速保证过线
+    s.vx = Math.sin(params.angle) * v;
+    s.vy = Math.cos(params.angle) * v;
+    s.curl = params.curl;
+    s.thrown = true;
+    sim.push(s);
+
+    const path = [{ x: s.x, y: s.y }];
+    const dt = 1 / 60;
+    let guard = 0, hits = 0, anyMoving = true;
+    while (guard++ < 2200 && anyMoving) {
+      anyMoving = false;
+      for (const st of sim) {
+        if (!st.active) continue;
+        integrate(st, dt, !!params.sweep);
+        checkBounds(st);
+        if (st.active && st.moving) anyMoving = true;
+      }
+      for (let i = 0; i < sim.length; i++) {
+        if (!sim[i].active) continue;
+        for (let j = i + 1; j < sim.length; j++) {
+          if (!sim[j].active) continue;
+          if (collide(sim[i], sim[j])) hits++;
+        }
+      }
+      if (guard % 5 === 0 && s.active && s.moving) path.push({ x: s.x, y: s.y });
+    }
+    path.push({ x: s.x, y: s.y });
+    return { final: sim, path, stone: s, hits };
+  }
+
+  /* ---- 计分：返回 { team|null, points, dists } ---- */
+  function scoreEnd(stones) {
+    const inHouse = stones.filter(s => s.active &&
+      Math.hypot(s.x - C.TEE_X, s.y - C.TEE_Y) <= C.HOUSE_R + C.STONE_R);
+    if (!inHouse.length) return { team: null, points: 0, dists: [] };
+    const dists = inHouse.map(s => ({
+      team: s.team, id: s.id,
+      d: Math.hypot(s.x - C.TEE_X, s.y - C.TEE_Y),
+    })).sort((a, b) => a.d - b.d);
+    const first = dists[0].team;
+    let points = 0;
+    for (const e of dists) { if (e.team === first) points++; else break; }
+    return { team: first, points, dists };
+  }
+
+  /* FGZ：壶是否处于自由防守区（前卫线到大本营前沿之间、不在大本营内） */
+  function inFGZ(s) {
+    return s.active && s.y > C.FAR_HOG &&
+      Math.hypot(s.x - C.TEE_X, s.y - C.TEE_Y) > C.HOUSE_R + C.STONE_R;
+  }
+
+  window.Physics = { C, makeStone, cloneStones, step, simulate, scoreEnd, inFGZ };
 })();

@@ -1,172 +1,116 @@
+/* ============================================================
+ * Curling Clash V3 — audio.js
+ * WebAudio 程序化音效：滑行摩擦、碰撞、扫冰、观众氛围、得分
+ * 零外部音频文件，离线可用
+ * ============================================================ */
 (function () {
-'use strict';
-const CC = (window.CC = window.CC || {});
- class SoundEngine {
-constructor() {
-this.ctx = null;
-this.muted = false;
-this.slideGain = null;
-this.slideFilter = null;
-this.brushGain = null;
-this.noiseBuffer = null;
-try { this.muted = localStorage.getItem('cc2_muted') === '1'; } catch (e) { /* ignore */ }
-}
- ensure() {
-if (this.ctx) {
-if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
-return true;
-}
-const AC = window.AudioContext || window.webkitAudioContext;
-if (!AC) return false;
-try {
-this.ctx = new AC();
-} catch (e) {
-return false;
-}
-const ctx = this.ctx;
-this.master = ctx.createGain();
-this.master.gain.value = this.muted ? 0 : 0.75;
-this.master.connect(ctx.destination);
+  'use strict';
 
-// Shared noise buffer (2s white noise)
-      const len = ctx.sampleRate * 2;
-this.noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
-const data = this.noiseBuffer.getChannelData(0);
-let last = 0;
-for (let i = 0; i < len; i++) {
-const w = Math.random() * 2 - 1;
-last = (last + 0.04 * w) / 1.04; // brown-ish noise base
-        data[i] = last * 3.2 + w * 0.25;
-}
+  let ctx = null, master = null, muted = false;
+  let slideSrc = null, slideGain = null, crowdGain = null;
 
-// Continuous slide loop
-      const src = ctx.createBufferSource();
-src.buffer = this.noiseBuffer;
-src.loop = true;
-this.slideFilter = ctx.createBiquadFilter();
-this.slideFilter.type = 'bandpass';
-this.slideFilter.frequency.value = 320;
-this.slideFilter.Q.value = 0.9;
-this.slideGain = ctx.createGain();
-this.slideGain.gain.value = 0;
-src.connect(this.slideFilter).connect(this.slideGain).connect(this.master);
-src.start();
+  function ensure() {
+    if (ctx) return true;
+    try {
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      master = ctx.createGain(); master.gain.value = 0.55;
+      master.connect(ctx.destination);
+      return true;
+    } catch (e) { return false; }
+  }
 
-// Sweeping brush loop
-      const bsrc = ctx.createBufferSource();
-bsrc.buffer = this.noiseBuffer;
-bsrc.loop = true;
-bsrc.playbackRate.value = 1.7;
-const bf = ctx.createBiquadFilter();
-bf.type = 'highpass';
-bf.frequency.value = 1100;
-this.brushGain = ctx.createGain();
-this.brushGain.gain.value = 0;
-bsrc.connect(bf).connect(this.brushGain).connect(this.master);
-bsrc.start();
-return true;
-}
- toggleMute() {
-this.muted = !this.muted;
-if (this.master) this.master.gain.value = this.muted ? 0 : 0.75;
-try { localStorage.setItem('cc2_muted', this.muted ? '1' : '0'); } catch (e) { /* ignore */ }
-return this.muted;
-}
+  function noiseBuffer(sec) {
+    const buf = ctx.createBuffer(1, ctx.sampleRate * sec, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
 
-// Called each animation frame with max stone speed and sweeping state
-    updateMotion(maxSpeed, sweeping) {
-if (!this.ctx || !this.slideGain) return;
-const t = this.ctx.currentTime;
-const g = Math.min(0.32, maxSpeed * 0.045);
-this.slideGain.gain.setTargetAtTime(g, t, 0.06);
-this.slideFilter.frequency.setTargetAtTime(180 + maxSpeed * 180, t, 0.08);
-this.brushGain.gain.setTargetAtTime(sweeping && maxSpeed > 0.1 ? 0.11 : 0, t, 0.04);
-}
- clack(intensity) {
-if (!this.ensure() || this.muted) return;
-const ctx = this.ctx;
-const t = ctx.currentTime;
-const amp = Math.min(1, Math.max(0.12, intensity / 3.2));
+  /* 壶滑行：持续带通噪声，音调随速度 */
+  function startSlide() {
+    if (!ensure() || slideSrc) return;
+    slideSrc = ctx.createBufferSource();
+    slideSrc.buffer = noiseBuffer(2); slideSrc.loop = true;
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 300; bp.Q.value = 1.2;
+    slideGain = ctx.createGain(); slideGain.gain.value = 0;
+    slideSrc.connect(bp); bp.connect(slideGain); slideGain.connect(master);
+    slideSrc.start();
+  }
+  function setSlide(speed) {
+    if (!slideGain) return;
+    const v = Math.min(1, speed / 3.5);
+    slideGain.gain.setTargetAtTime(v * 0.14, ctx.currentTime, 0.08);
+  }
+  function stopSlide() {
+    if (slideGain) slideGain.gain.setTargetAtTime(0, ctx.currentTime, 0.1);
+  }
 
-// Granite knock body
-      for (const [freq, dur, vol] of [[195, 0.09, 0.42], [540, 0.065, 0.3], [1180, 0.035, 0.18]]) {
-const osc = ctx.createOscillator();
-const g = ctx.createGain();
-osc.type = 'triangle';
-osc.frequency.setValueAtTime(freq * (0.94 + Math.random() * 0.12), t);
-osc.frequency.exponentialRampToValueAtTime(freq * 0.65, t + dur);
-g.gain.setValueAtTime(vol * amp, t);
-g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-osc.connect(g).connect(this.master);
-osc.start(t);
-osc.stop(t + dur + 0.02);
-}
+  /* 碰撞：短促撞击声，强度可调 */
+  function hit(impact) {
+    if (!ensure()) return;
+    const v = Math.min(1, impact / 2.5);
+    const o = ctx.createOscillator(); o.type = 'triangle';
+    o.frequency.setValueAtTime(900 + Math.random() * 500, ctx.currentTime);
+    o.frequency.exponentialRampToValueAtTime(180, ctx.currentTime + 0.08);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.4 * v + 0.08, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
+    o.connect(g); g.connect(master); o.start(); o.stop(ctx.currentTime + 0.16);
+    // 冰屑脆响
+    const n = ctx.createBufferSource(); n.buffer = noiseBuffer(0.08);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 3200;
+    const ng = ctx.createGain(); ng.gain.setValueAtTime(0.18 * v, ctx.currentTime);
+    ng.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.08);
+    n.connect(hp); hp.connect(ng); ng.connect(master); n.start();
+  }
 
-// Sharp click transient
-      const src = ctx.createBufferSource();
-src.buffer = this.noiseBuffer;
-const bp = ctx.createBiquadFilter();
-bp.type = 'bandpass';
-bp.frequency.value = 2200;
-bp.Q.value = 2.2;
-const g = ctx.createGain();
-g.gain.setValueAtTime(0.55 * amp, t);
-g.gain.exponentialRampToValueAtTime(0.001, t + 0.045);
-src.connect(bp).connect(g).connect(this.master);
-src.start(t, Math.random());
-src.stop(t + 0.06);
-}
- horn() {
-if (!this.ensure() || this.muted) return;
-const ctx = this.ctx;
-const t = ctx.currentTime;
-for (const f of [116, 174]) {
-const o = ctx.createOscillator();
-const g = ctx.createGain();
-o.type = 'sawtooth';
-o.frequency.value = f;
-const lp = ctx.createBiquadFilter();
-lp.type = 'lowpass';
-lp.frequency.value = 520;
-g.gain.setValueAtTime(0.001, t);
-g.gain.linearRampToValueAtTime(0.13, t + 0.04);
-g.gain.setValueAtTime(0.13, t + 0.32);
-g.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
-o.connect(lp).connect(g).connect(this.master);
-o.start(t);
-o.stop(t + 0.55);
-}
-}
- tone(freq, delay, dur, type, vol) {
-if (!this.ctx || this.muted) return;
-const ctx = this.ctx;
-const t = ctx.currentTime + delay;
-const o = ctx.createOscillator();
-const g = ctx.createGain();
-o.type = type || 'sine';
-o.frequency.value = freq;
-g.gain.setValueAtTime(0.001, t);
-g.gain.linearRampToValueAtTime(vol || 0.16, t + 0.015);
-g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-o.connect(g).connect(this.master);
-o.start(t);
-o.stop(t + dur + 0.03);
-}
- click() {
-if (!this.ensure() || this.muted) return;
-this.tone(660, 0, 0.05, 'sine', 0.08);
-}
- score(good) {
-if (!this.ensure() || this.muted) return;
-const notes = good ? [523.25, 659.25, 783.99, 1046.5] : [440, 392, 329.63];
-notes.forEach((f, i) => this.tone(f, i * 0.11, 0.45, 'triangle', 0.16));
-}
- fanfare() {
-if (!this.ensure() || this.muted) return;
-const notes = [523.25, 523.25, 523.25, 659.25, 783.99, 1046.5];
-const delays = [0, 0.12, 0.24, 0.36, 0.54, 0.72];
-notes.forEach((f, i) => this.tone(f, delays[i], i === notes.length - 1 ? 0.85 : 0.22, 'triangle', 0.2));
-}
-}
- CC.SoundEngine = SoundEngine;
+  /* 扫冰：沙沙声脉冲 */
+  function sweep() {
+    if (!ensure()) return;
+    const n = ctx.createBufferSource(); n.buffer = noiseBuffer(0.12);
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+    bp.frequency.value = 1800 + Math.random() * 800; bp.Q.value = 0.8;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.09, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+    n.connect(bp); bp.connect(g); g.connect(master); n.start();
+  }
+
+  /* 观众氛围：低通底噪 */
+  function startCrowd() {
+    if (!ensure() || crowdGain) return;
+    const src = ctx.createBufferSource(); src.buffer = noiseBuffer(3); src.loop = true;
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 420;
+    crowdGain = ctx.createGain(); crowdGain.gain.value = 0.05;
+    src.connect(lp); lp.connect(crowdGain); crowdGain.connect(master);
+    src.start();
+  }
+
+  /* 得分欢呼 / 终场哨 */
+  function cheer(big) {
+    if (!ensure()) return;
+    const n = ctx.createBufferSource(); n.buffer = noiseBuffer(big ? 1.4 : 0.7);
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 900; bp.Q.value = 0.4;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(big ? 0.35 : 0.2, ctx.currentTime + 0.1);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + (big ? 1.4 : 0.7));
+    n.connect(bp); bp.connect(g); g.connect(master); n.start();
+    if (big) { // 哨音
+      const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = 2100;
+      const og = ctx.createGain();
+      og.gain.setValueAtTime(0.12, ctx.currentTime);
+      og.gain.setValueAtTime(0.12, ctx.currentTime + 0.5);
+      og.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.7);
+      o.connect(og); og.connect(master); o.start(); o.stop(ctx.currentTime + 0.7);
+    }
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    if (ensure()) master.gain.value = muted ? 0 : 0.55;
+    return muted;
+  }
+
+  window.Audio2 = { startSlide, setSlide, stopSlide, hit, sweep, startCrowd, cheer, toggleMute };
 })();

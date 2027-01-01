@@ -1,677 +1,377 @@
+/* ============================================================
+ * Curling Clash V3 — main.js
+ * 游戏主循环与状态机：菜单→瞄准→蓄力→投掷(扫冰)→AI→局结算→终场
+ * 含 FGZ 规则、Hammer 转换、多镜头调度、AI 对 AI 观战/自测模式
+ * ============================================================ */
 (function () {
-'use strict';
-const CC = (window.CC = window.CC || {});
-const C = CC.C;
-const U = CC.utils;
-const P = CC.physics;
-const S = CC.score;
- class Game {
-constructor() {
-this.canvas = document.getElementById('gameCanvas');
-this.houseCanvas = document.getElementById('houseCanvas');
-this.sound = new CC.SoundEngine();
-this.renderer = new CC.Renderer(this.canvas, this.houseCanvas);
- this.cfg = { ends: 4, rocksPerTeam: 6, difficulty: 'normal', firstHammer: 0 };
-this.state = 'menu';
-this.phase = 'idle';
-this.stones = [];
-this.endScores = [[], []];
-this.totals = [0, 0];
-this.thrown = [0, 0];
-this.hammer = 0;
-this.currentTeam = 0;
-this.endIndex = 0;
-this.fgzLimit = S.fgzLimitFor(this.cfg.rocksPerTeam);
-this.nextId = 1;
-this.timers = [];
-this.aiToken = 0;
- this.spin = 0;
-this.power = P.powerForStopY(0);
-this.aimAngle = 0;
-this.aimPoint = { x: 0, y: 0 };
-this.showPreview = true;
-this.previewDirty = true;
-this.previewCooldown = 0;
-this.charging = false;
-this.chargeT = 0;
-this.chargeStartPower = 0.66;
- this.activeShotId = null;
-this.activeShotTeam = 0;
-this.pendingVel = { vx: 0, vy: 0 };
-this.aiSweepUntilY = -Infinity;
-this.settleTimer = 0;
-this.stepSweepSet = new Set();
-this.renderSweepIds = new Set();
-this.sweepActiveNow = false;
-this.beforeShotSnapshot = null;
-this.thrownBeforeThisShot = 0;
-this.subEvents = [];
-this.lastClackTime = 0;
-this.sprayTimer = 0;
- this.timeScales = [1, 2, 3];
-this.speedIndex = 0;
-this.timeScale = 1;
-this.stats = { playerThrows: 0, takeouts: 0, drawsInHouse: 0, bestEnd: 0 };
- this.populateDemoStones();
- this.ui = new CC.UI(this);
-try {
-const saved = JSON.parse(localStorage.getItem(C.STORAGE_KEY) || 'null');
-this.ui.loadSettingsToForm(saved);
-} catch (e) { /* ignore */ }
- this.input = new CC.InputManager(this.canvas, this.houseCanvas, this.inputHandlers());
-this.input.bindSweepButton(document.getElementById('sweepBtn'));
-      this.ui.setSpin(this.spin);
-      this.ui.setPower(this.power);
-      this.ui.setCameraButtons(this.renderer.camMode);
-      this.ui.setTelemetry(0, 0, '—');
-      this.ui.setTelemetry(0, 0, '—');
-this.ui.setSpeed(this.timeScale);
-this.ui.updateScoreboard(this);
-this.ui.updateRocks(this);
-this.ui.setTurnInfo(this);
- window.addEventListener('resize', () => this.renderer.resize());
-if (window.ResizeObserver) {
-new ResizeObserver(() => this.renderer.resize()).observe(this.canvas);
-}
- this.lastFrame = performance.now();
-this.hudTimer = 0;
-this.raf = requestAnimationFrame((t) => this.loop(t));
-}
- inputHandlers() {
-return {
-onInteract: () => this.sound.ensure(), onHover: (x, y) => { if (this.state === 'aiming' && !this.charging) this.aimAtScreen(x, y, false, true); }, onClickAim: (x, y) => { if (this.state === 'aiming' && !this.charging) { this.aimAtScreen(x, y, true, false); this.sound.click(); } }, onHouseHover: (x, y) => { if (this.state === 'aiming' && !this.charging) this.aimAtHouseScreen(x, y, false, true); }, onHouseAim: (x, y) => { if (this.state === 'aiming' && !this.charging) { this.aimAtHouseScreen(x, y, true, false); this.sound.click(); } }, onChargeStart: () => this.startCharge(), onChargeEnd: () => this.endCharge(true), onChargeCancel: () => this.endCharge(false), onSweepChange: () => {}, onAngleAxis: (axis, dt) => {
-if (this.state !== 'aiming' || this.charging) return;
-this.aimAngle = U.clamp(this.aimAngle + axis * 0.055 * dt, -C.MAX_ANGLE, C.MAX_ANGLE);
-this.syncAimPoint();
-this.previewDirty = true;
-}, onPowerAxis: (axis, dt) => {
-if (this.state !== 'aiming' || this.charging) return;
-this.setPower(this.power + axis * 0.22 * dt);
-}, onSpin: (spin) => { if (this.state === 'aiming') { this.setSpin(spin); this.sound.click(); } }, onPrimary: () => this.primaryAction(), onCycleCam: () => { this.setCameraMode(this.renderer.cycleCamera()); }, onCycleSpeed: () => this.cycleSpeed(), onToggleMute: () => { const m = this.sound.toggleMute(); this.ui.setSoundIcon(m); }, onPresetStep: (dir) => {
-if (this.state !== 'aiming') return;
-const cur = Math.max(0, this.ui.presetPowers.findIndex((p) => Math.abs(p - this.power) < 0.01));
-const next = U.clamp(cur + dir, 0, C.PRESETS.length - 1);
-this.applyPreset(next);
-}, onEscape: () => {
-if (this.ui.isOverlayOpen('rulesOverlay')) this.ui.closeRules();
-else if (this.charging) this.endCharge(false);
-}, onHelp: () => {
-if (this.ui.isOverlayOpen('rulesOverlay')) this.ui.closeRules();
-else this.ui.openRules();
-}, onWheel: (dy) => { this.renderer.zoomBy(dy < 0 ? 1.12 : 1 / 1.12); }, isAiming: () => this.state === 'aiming', isSliding: () => this.state === 'sliding' };
-}
- saveSettings() {
-try { localStorage.setItem(C.STORAGE_KEY, JSON.stringify(this.ui.getSettings())); } catch (e) { /* ignore */ }
-}
- populateDemoStones() {
-this.stones = [ P.makeStone({ id: 901, team: 0, num: 1, x: -0.22, y: 0.12 }), P.makeStone({ id: 902, team: 1, num: 1, x: 0.45, y: -0.35 }), P.makeStone({ id: 903, team: 0, num: 2, x: -0.55, y: -0.55 }), P.makeStone({ id: 904, team: 1, num: 2, x: 0.15, y: -4.3 }), P.makeStone({ id: 905, team: 1, num: 3, x: -1.05, y: 0.5 }) ];
-this.endEval = S.evaluateEnd(this.stones);
-}
- schedule(delaySec, fn) {
-this.timers.push({ t: delaySec, fn });
-}
- clearScheduled() {
-this.timers.length = 0;
-this.aiToken++;
-}
- backToMenu() {
-this.clearScheduled();
-this.charging = false;
-this.phase = 'idle';
-this.state = 'menu';
-this.thrown = [0, 0];
-this.endIndex = 0;
-this.hammer = 0;
-this.currentTeam = 0;
-this.endScores = [[], []];
-this.totals = [0, 0];
-this.populateDemoStones();
-this.ui.showOverlay('endOverlay', false);
-this.ui.showOverlay('matchOverlay', false);
-this.ui.showOverlay('menuOverlay', true);
-this.ui.setTurnInfo(this);
-}
- startMatch(settings) {
-this.clearScheduled();
-this.sound.ensure();
-this.cfg = {
-ends: Number(settings.ends) || 4, rocksPerTeam: Number(settings.rocksPerTeam) || 6, difficulty: settings.difficulty || 'normal', firstHammer: Number(settings.firstHammer) || 0 };
-this.fgzLimit = S.fgzLimitFor(this.cfg.rocksPerTeam);
-this.stones = [];
-this.endScores = [[], []];
-this.totals = [0, 0];
-this.thrown = [0, 0];
-this.endIndex = 0;
-this.hammer = this.cfg.firstHammer;
-this.currentTeam = 1 - this.hammer;
-this.phase = 'idle';
-this.spin = 0;
-this.power = P.powerForStopY(0);
-this.aimAngle = 0;
-this.syncAimPoint();
-this.charging = false;
-this.activeShotId = null;
-this.nextId = 1;
-this.stats = { playerThrows: 0, takeouts: 0, drawsInHouse: 0, bestEnd: 0 };
-this.renderSweepIds.clear();
- this.ui.clearFeed();
-this.ui.showOverlay('menuOverlay', false);
-this.ui.showOverlay('endOverlay', false);
-this.ui.showOverlay('matchOverlay', false);
-this.ui.showOverlay('rulesOverlay', false);
-this.ui.setSpin(this.spin);
-this.ui.setPower(this.power);
-this.ui.addFeed('比赛开始！红队（你）对阵黄队（AI），共 ' + this.cfg.ends + ' 局，每队 ' + this.cfg.rocksPerTeam + ' 壶。', 'good');
-this.ui.addFeed(C.TEAM_NAMES[this.hammer] + ' 获得首局后手权 (Hammer)。');
-this.beginTurn();
-}
- beginTurn() {
-this.phase = 'idle';
-this.activeShotId = null;
-this.charging = false;
-this.renderSweepIds.clear();
-this.previewDirty = true;
-this.settleTimer = 0;
- this.ui.setTurnInfo(this);
-this.ui.setSpin(this.spin);
-this.ui.setPower(this.power);
- if (this.currentTeam === C.TEAM_PLAYER) {
-this.state = 'aiming';
-this.ui.setTurnInfo(this);
-this.ui.setStatusPill('你的回合 · 瞄准目标并投壶');
-this.ui.setStrategyTip(this.computeStrategyTip());
-this.previewDirty = true;
-} else {
-this.state = 'aiThinking';
-this.ui.setTurnInfo(this);
-this.ui.setStatusPill('AI 正在推演线路与碰撞...');
-this.runAiTurn();
-}
-}
- runAiTurn() {
-const token = ++this.aiToken;
-const t0 = performance.now();
-const diff = C.DIFFICULTY[this.cfg.difficulty] || C.DIFFICULTY.normal;
-const aiCtx = {
-team: C.TEAM_AI, rocksPerTeam: this.cfg.rocksPerTeam, thrownBefore: this.thrown[0] + this.thrown[1], fgzLimit: this.fgzLimit, hammerTeam: this.hammer, scoreDiff: this.totals[1] - this.totals[0], endIndex: this.endIndex, totalEnds: this.cfg.ends, difficultyKey: this.cfg.difficulty, myNum: this.thrown[1] + 1 };
- CC.ai.chooseShot(this.stones, aiCtx, (done, total) => {
-if (token !== this.aiToken || this.state !== 'aiThinking') return;
-this.ui.setStatusPill('AI 模拟线路中 (' + done + '/' + total + ')...');
-}).then((shot) => {
-const elapsed = performance.now() - t0;
-const waitMs = Math.max(0, diff.thinkMs - elapsed);
-setTimeout(() => {
-if (token !== this.aiToken || this.state !== 'aiThinking') return;
-this.spin = shot.spin;
-this.power = shot.power;
-this.aimAngle = shot.angle;
-this.syncAimPoint();
-this.ui.setSpin(this.spin);
-this.ui.setPower(this.power);
-this.aiSweepUntilY = shot.sweepUntilY;
-this.executeThrow({ angle: shot.angle, power: shot.power, spin: shot.spin, isAI: true, label: shot.label });
-}, waitMs);
-});
-}
- computeStrategyTip() {
-const ev = S.evaluateEnd(this.stones);
-const m = S.liveMeasure(this.stones);
-const rocksLeftMe = this.cfg.rocksPerTeam - this.thrown[0];
-const rocksLeftAi = this.cfg.rocksPerTeam - this.thrown[1];
-const fgzOn = (this.thrown[0] + this.thrown[1]) < this.fgzLimit;
-const guardBlocks = this.stones.some((s) => s.team === 1 && S.inFgzZone(s) && Math.abs(s.x) < 0.55);
- if (!this.stones.length) {
-return this.hammer === 0 ? '你拥有本局后手权（最后一壶）：先投一颗中路「占位」或精准「进营」占住圆心，掌控主动。' : '本局 AI 后手：先用「进营」抢占圆心，逼对手后手强攻；留意自由防守区规则。';
-}
-if (ev.winner === 1) {
-if (guardBlocks && fgzOn) return '对方中路有受保护的占位壶：切勿直球硬撞（FGZ 违例会恢复），选「左旋/右旋」画弧线绕进营！';
-if (m.yellow < 0.5) return '黄壶距圆心仅 ' + U.formatMeters(m.yellow) + '：推荐「轻击/击打」清掉它；中路受阻就用旋转弧线进营贴近。';
-return '圆心暂被黄队控制：可旋转进营贴近圆心，或选「轻击」敲掉对方领先壶。';
-}
-if (ev.winner === 0) {
-if (rocksLeftAi >= 2 && rocksLeftMe > 1) return '你暂时领先（红壶距圆心 ' + U.formatMeters(m.red) + '）：可再进营一颗扩大优势，或「占位」保护得分壶。';
-return '收尾关键壶：护住你的领先红壶，或用「击打/猛击」清掉对方最接近圆心的威胁壶。';
-}
-return '场上壶多但未进大本营：选「进营」直取圆心，注意利用旋转绕过中路壶群。';
-}
- aimAtScreen(sx, sy, click, fromHover) {
-const w = this.renderer.screenToWorld(sx, sy);
-const dy = Math.max(4, w.y - C.HACK_Y);
-this.aimAngle = U.clamp(Math.atan2(w.x, dy), -C.MAX_ANGLE, C.MAX_ANGLE);
-this.aimPoint = w;
-this.previewDirty = true;
-if (click) this.ui.setStatusPill('已锁定瞄准方向 · 按 Enter 或点「投出冰壶」');
-}
- aimAtHouseScreen(hx, hy) {
-const w = this.renderer.houseScreenToWorld(hx, hy);
-this.aimAngle = P.angleForTarget(w.x, w.y);
-this.aimPoint = w;
-this.previewDirty = true;
-}
- syncAimPoint() {
-this.aimPoint = { x: Math.tan(this.aimAngle) * (0 - C.HACK_Y), y: 0 };
-}
- setSpin(spin) {
-if (this.state !== 'aiming') return;
-this.spin = spin;
-this.ui.setSpin(spin);
-this.previewDirty = true;
-}
- setPower(power) {
-this.power = U.clamp(power, 0, 1);
-this.ui.setPower(this.power);
-this.previewDirty = true;
-}
- applyPreset(index) {
-if (this.state !== 'aiming') return;
-const p = C.PRESETS[index];
-if (!p) return;
-this.setPower(this.ui.presetPowers[index]);
-this.ui.setStatusPill('已选「' + p.short + '」力度 · 可继续瞄准或点投出');
-}
- setCameraMode(mode) {
-this.renderer.setCameraMode(mode);
-this.ui.setCameraButtons(mode);
-}
- cycleSpeed() {
-this.speedIndex = (this.speedIndex + 1) % this.timeScales.length;
-this.timeScale = this.timeScales[this.speedIndex];
-this.ui.setSpeed(this.timeScale);
-this.sound.click();
-}
- startCharge() {
-if (this.state !== 'aiming' || this.charging) return;
-this.charging = true;
-this.chargeT = 0;
-this.chargeStartPower = this.power;
-this.ui.setStatusPill('蓄力中... 松开空格 / 鼠标投出');
-}
- endCharge(shouldThrow) {
-if (!this.charging) return;
-this.charging = false;
-if (shouldThrow && this.state === 'aiming') this.playerThrow();
-}
- playerThrow() {
-if (this.state !== 'aiming') return;
-this.charging = false;
-this.input.chargeKey = this.input.chargePointer = false;
-this.aiSweepUntilY = -Infinity;
-this.executeThrow({ angle: this.aimAngle, power: this.power, spin: this.spin, isAI: false });
-}
- primaryAction() {
-if (this.ui.isOverlayOpen('rulesOverlay')) { this.ui.closeRules(); return; }
-if (this.state === 'menu') { this.startMatch(this.ui.getSettings()); return; }
-if (this.ui.isOverlayOpen('endOverlay')) { this.advanceAfterEnd(); return; }
-if (this.ui.isOverlayOpen('matchOverlay')) { this.startMatch(this.cfg); return; }
-if (this.state === 'aiming') this.playerThrow();
-}
- executeThrow(opts) {
-const team = opts.isAI ? C.TEAM_AI : C.TEAM_PLAYER;
-const angle = U.clamp(opts.angle, -C.MAX_ANGLE, C.MAX_ANGLE);
-const power = U.clamp(opts.power, 0, 1);
-const spin = opts.spin || 0;
-const v0 = P.powerToSpeed(power);
+  'use strict';
+  const P = window.Physics, C = P.C;
 
-// Snapshot board before throw for FGZ rollback & takeout stats
-      this.beforeShotSnapshot = this.stones.filter((s) => s.active !== false).map((s) => {
-const c = P.cloneStone(s);
-c.vx = 0; c.vy = 0;
-return c;
-});
-this.thrownBeforeThisShot = this.thrown[0] + this.thrown[1];
-this.shotTeam = team;
-this.shotHadCollision = false;
- const stone = P.makeStone({
-id: this.nextId++, team, num: this.thrown[team] + 1, x: 0, y: C.HACK_Y, vx: 0, vy: 0, spin, throwing: true });
-this.stones.push(stone);
+  /* ---------------- 全局状态 ---------------- */
+  const G = {
+    phase: 'menu',          // menu|aim|charging|throwing|ai-think|settle|final
+    demo: false,            // AI 对 AI
+    totalEnds: 4,
+    aiSamples: 60,
+    endNum: 1,
+    stones: [],             // 当前局场上壶
+    thrownCount: 0,         // 本局已投数
+    throwTeam: 0,
+    hammer: 0,              // 后手队（第1局默认红队）
+    scores: [[], []],       // 每局得分
+    totals: [0, 0],
+    names: ['红队 YOU', '黄队 CPU'],
+    thrownStone: null,
+    trajectory: null,
+    aiming: null,           // {angle, power, curl}
+    sweeping: false,
+    camMode: 'auto', camOverride: null,
+    timeScale: 1,
+    lastTrajCalc: 0,
+  };
 
-// Delivery push-off parameters from hack to release line
-      const rx = P.releaseXForAngle(angle);
-const ry = C.RELEASE_Y;
-const dx = rx - 0, dy = ry - C.HACK_Y;
-const L = Math.hypot(dx, dy);
-const T = C.PUSH_TIME;
-// Position profile s(u) = L * ((1-k)*u + k*u^2) with velocity at u=1 equal to v0
-      const k = U.clamp((v0 * T) / L - 1, -0.55, 1.4);
- this.push = {
-stone, u: 0, T, L, k, dirX: dx / L, dirY: dy / L, vxFinal: v0 * Math.sin(angle), vyFinal: v0 * Math.cos(angle), angle };
- this.activeShotId = stone.id;
-this.activeShotTeam = team;
-this.phase = 'delivery';
-this.state = 'sliding';
-this.settleTimer = 0;
-this.previewDirty = false;
-this.renderSweepIds.clear();
- if (team === 0) this.stats.playerThrows++;
- const spinText = spin < 0 ? '左旋' : spin > 0 ? '右旋' : '直球';
-const label = opts.label || (power < 0.45 ? '占位/轻挡' : power < 0.74 ? '进营 Draw' : power < 0.86 ? '轻击 Control' : '击打 Hit');
-this.ui.addFeed((team === 0 ? '你' : 'AI') + ' 投出「' + label + '」· ' + spinText + ' · 力度 ' + Math.round(power * 100) + '%', team === 0 ? 'red' : 'yellow');
-this.ui.setTurnInfo(this);
-this.ui.setStatusPill(team === 0 ? '按住 空格 / 鼠标 / 扫冰键 进行扫冰！' : '黄队冰壶滑行中 · 观察线路与碰撞');
-}
- computeSweepTargets() {
-const out = [];
-const active = this.stones.find((s) => s.id === this.activeShotId && s.active !== false);
-if (active && (active.vx !== 0 || active.vy !== 0)) out.push(active);
-else {
-for (const s of this.stones) {
-if (s.active !== false && s.team === this.activeShotTeam && (s.vx !== 0 || s.vy !== 0)) out.push(s);
-}
-}
-return out;
-}
- updateSweepForSubstep() {
-this.stepSweepSet.clear();
-if (this.phase !== 'coast') return false;
-const targets = this.computeSweepTargets();
-if (!targets.length) return false;
-if (this.activeShotTeam === C.TEAM_PLAYER) {
-if (!this.input.isSweeping()) return false;
-for (const s of targets) this.stepSweepSet.add(s.id);
-} else {
-for (const s of targets) {
-if (s.y < this.aiSweepUntilY) this.stepSweepSet.add(s.id);
-}
-}
-return this.stepSweepSet.size > 0;
-}
- processEvents(events) {
-const now = performance.now();
-for (const e of events) {
-if (e.type === 'hit') {
-this.shotHadCollision = true;
-if (now - this.lastClackTime > 26) {
-this.sound.clack(e.speed);
-this.lastClackTime = now;
-}
-this.renderer.spawnBurst(e.x, e.y, Math.min(24, 6 + Math.round(e.speed * 5)), 'ice', Math.min(2, 0.5 + e.speed * 0.4));
-if (e.speed > 0.9) this.renderer.addShake(Math.min(12, e.speed * 2.2));
-} else if (e.type === 'out') {
-const bx = e.reason === 'side' ? U.clamp(e.x, -C.HALF_W + 0.04, C.HALF_W - 0.04) : e.x;
-this.renderer.spawnBurst(bx, e.y, 18, 'ice', 1.2);
-}
-}
-}
- finishThrow() {
-if (this.state !== 'sliding' || this.phase === 'idle') return;
-this.phase = 'idle';
-const thrown = this.stones.find((s) => s.id === this.activeShotId);
-const team = this.activeShotTeam;
+  const params = new URLSearchParams(location.search);
+  const AUTOTEST = params.get('autotest') === '1';
+  window.__TEST = { errors: [] };
+  window.addEventListener('error', e => window.__TEST.errors.push(String(e.message)));
 
-// 1. Hog line rule
-      let hogged = false;
-if (P.applyHogRule(thrown)) {
-hogged = true;
-this.sound.horn();
-this.ui.toast('未完全越过掷线 (Hog Line)，冰壶移出', 'warn', 2200);
-this.renderer.addFloater(thrown.x, thrown.y, '未过掷线 HOGGED', '#fbbf24', false);
-this.renderer.spawnBurst(thrown.x, thrown.y, 18, 'ice', 1);
-this.ui.addFeed((team === 0 ? '红队' : '黄队') + ' 冰壶未过掷线，被移除。', 'warn');
-}
+  /* ---------------- 相机 ---------------- */
+  function updateCamera() {
+    if (G.camOverride) { window.Renderer.setCamera(G.camOverride, G.thrownStone); return; }
+    if (G.phase === 'throwing' && G.thrownStone && G.thrownStone.active) {
+      if (G.thrownStone.y > C.FAR_HOG - 2 || G.thrownCount >= 6)
+        window.Renderer.setCamera('house');
+      else window.Renderer.setCamera('follow', G.thrownStone);
+    } else if (G.thrownCount >= 6) {
+      window.Renderer.setCamera('house');
+    } else {
+      window.Renderer.setCamera('wide');
+    }
+  }
 
-// 2. Free guard zone rule (restore positions & remove thrown rock)
-      let fgzFoul = false;
-const currentStones = this.stones;
-const violId = S.findFgzViolation(this.beforeShotSnapshot, currentStones, this.fgzLimit, this.thrownBeforeThisShot);
-if (violId !== null) {
-fgzFoul = true;
-this.stones = this.beforeShotSnapshot.map((s) => {
-const c = P.cloneStone(s); c.vx = 0; c.vy = 0; return c;
-});
-this.sound.horn();
-this.ui.toast('自由防守区 (FGZ) 规则：不得击出受保护的占位壶！本壶无效并恢复原位', 'danger', 3200);
-this.renderer.addFloater(0, -3.5, 'FGZ 违例 · 恢复原位', '#f87171', true);
-this.ui.addFeed('触发自由防守区规则：' + (team === 0 ? '红队' : '黄队') + ' 本壶无效，冰面恢复原位。', 'warn');
-}
+  /* ---------------- 瞄准（屏幕→世界反变换） ---------------- */
+  function screenToWorld(sx, sy) {
+    const cam = window.Renderer.cam;
+    return { x: cam.cx + (sy - 400) / cam.s, y: cam.cy + (sx - 640) / cam.s };
+  }
+  function computeAim(power) {
+    const w = screenToWorld(window.Input.state.mouseX, window.Input.state.mouseY);
+    let ang = Math.atan2(w.x - C.RELEASE_X, w.y - C.RELEASE_Y);
+    ang = Math.max(-0.28, Math.min(0.28, ang));
+    return { angle: ang, power, curl: window.Input.state.curl };
+  }
 
-// 3. Outcome stats & celebrations
-      if (!fgzFoul) {
-const activeIds = new Set(this.stones.filter((s) => s.active !== false).map((s) => s.id));
-const removedOppIds = this.beforeShotSnapshot.filter((b) => b.team !== team && !activeIds.has(b.id)).map((b) => b.id);
-const removedCount = removedOppIds.length;
- if (removedCount >= 2 && !hogged) {
-this.ui.toast('精彩双飞！一次清掉对方 ' + removedCount + ' 颗冰壶', 'good', 2600);
-this.renderer.addFloater(0, 0.5, '双飞击打 DOUBLE!', '#facc15', true);
-this.renderer.addShake(10);
-this.sound.score(true);
-this.ui.addFeed((team === 0 ? '红队' : '黄队') + ' 打出双飞，带走对方 ' + removedCount + ' 壶！', 'good');
-} else if (removedCount === 1) {
-this.ui.addFeed((team === 0 ? '红队' : '黄队') + ' 击打命中，清掉对方 1 壶。', team === 0 ? 'red' : 'yellow');
-}
- if (team === 0) {
-this.stats.takeouts += removedCount;
-const tNow = this.stones.find((s) => s.id === this.activeShotId);
-if (tNow && removedCount === 0 && S.inHouse(tNow)) {
-this.stats.drawsInHouse++;
-const d = S.distToButton(tNow);
-if (d < 0.35) {
-this.renderer.addFloater(tNow.x, tNow.y, '贴近圆心 ' + Math.round(d * 100) + 'cm', '#38bdf8', false);
-}
-}
-}
-}
- this.stones = this.stones.filter((s) => s.active !== false);
-this.renderSweepIds.clear();
-this.thrown[team]++;
+  /* ---------------- 投掷执行 ---------------- */
+  function executeThrow(team, shot) {
+    const s = P.makeStone(C.RELEASE_X, C.RELEASE_Y, team);
+    const v = C.V_MAX * (0.35 + 0.65 * shot.power);
+    s.vx = Math.sin(shot.angle) * v;
+    s.vy = Math.cos(shot.angle) * v;
+    s.curl = shot.curl; s.thrown = true;
+    G.stones.push(s);
+    G.thrownStone = s;
+    G.thrownCount++;
+    G.phase = 'throwing';
+    G.trajectory = null; G.aiming = null;
+    window.UI.powerBar(false);
+    window.Audio2.startSlide();
+    window.UI.banner(team === 0 ? '红队投掷' : '黄队投掷', 1200);
+  }
 
-// 4. Next turn or end of end
-      if (this.thrown[0] >= this.cfg.rocksPerTeam && this.thrown[1] >= this.cfg.rocksPerTeam) {
-this.phase = 'idle';
-const endEval = S.evaluateEnd(this.stones);
-this.ui.setStatusPill('本局结束 · 正在核算比分');
-this.schedule(1.1, () => this.finishEnd(endEval));
-} else {
-this.currentTeam = 1 - this.currentTeam;
-this.schedule(0.35, () => { if (this.state === 'sliding') this.beginTurn(); });
-}
-}
- finishEnd(ev) {
-if (this.state !== 'sliding') return;
-ev = ev || S.evaluateEnd(this.stones);
-const idx = this.endIndex;
-this.endScores[0].push(ev.winner === 0 ? ev.points : 0);
-this.endScores[1].push(ev.winner === 1 ? ev.points : 0);
-this.totals[0] += this.endScores[0][idx];
-this.totals[1] += this.endScores[1][idx];
-this.stats.bestEnd = Math.max(this.stats.bestEnd, ev.winner === 0 ? ev.points : 0);
- const prevHammer = this.hammer;
-this.pendingNextHammer = S.nextHammer(this.hammer, ev.winner);
-const playedEnds = this.endScores[0].length;
-this.isMatchEndNow = playedEnds >= this.cfg.ends && this.totals[0] !== this.totals[1];
-const goingExtra = !this.isMatchEndNow && playedEnds >= this.cfg.ends && this.totals[0] === this.totals[1];
- this.state = 'endReview';
-this.phase = 'idle';
-this.ui.setTurnInfo(this);
-this.ui.setStatusPill(ev.winner === null ? '空局结束' : (ev.winner === 0 ? '红队本局得分！' : '黄队本局得分'));
- const isExtra = this.endIndex >= this.cfg.ends;
-const title = isExtra ? '加赛局（第 ' + (this.endIndex + 1) + ' 局）结束' : '第 ' + (this.endIndex + 1) + ' 局结束';
-const scoreText = ev.winner === null ? '空局 · 双方均未得分' : (ev.winner === 0 ? '红队（你）' : '黄队 AI') + ' 本局得 ' + ev.points + ' 分';
- let detailText;
-if (ev.winner !== null) {
-const top = ev.ranked[0];
-detailText = '最接近圆心的是 ' + C.TEAM_NAMES[top.team] + ' 的 ' + top.num + ' 号壶（距圆心 ' + U.formatMeters(top.dist) + '），共有 ' + ev.points + ' 颗壶比对方最近壶更靠近圆心。';
-} else {
-detailText = '局末没有任何冰壶停留在 12 英尺大本营内或擦线，本局为双方均不得分的空局。';
-}
- const hammerText = this.pendingNextHammer === prevHammer ? '下一局后手权保持不变：' + C.TEAM_NAMES[this.pendingNextHammer] + (ev.winner === null ? '（空局保留后手）' : '') : '下一局后手权移交：' + C.TEAM_NAMES[this.pendingNextHammer] + '（得分方交出后手）';
- const nextLabel = this.isMatchEndNow ? '查看最终结算 →' : goingExtra ? '进入加赛局 (Extra End) →' : '进入第 ' + (this.endIndex + 2) + ' 局 →';
- if (ev.winner !== null) {
-this.sound.score(ev.winner === 0);
-this.ui.addFeed('第 ' + (this.endIndex + 1) + ' 局结束：' + (ev.winner === 0 ? '红队' : '黄队') + ' 得 ' + ev.points + ' 分（总分 ' + this.totals[0] + ':' + this.totals[1] + '）。', ev.winner === 0 ? 'good' : 'yellow');
-} else {
-this.ui.addFeed('第 ' + (this.endIndex + 1) + ' 局为空局，后手不变。');
-}
- this.ui.showEndSummary({
-endNumber: this.endIndex + 1, isMatchEnd: this.isMatchEndNow, title, scoreText, detailText, totRed: this.totals[0], totYellow: this.totals[1], hammerText, nextLabel, stones: this.stones, ev, winner: ev.winner });
-}
- advanceAfterEnd() {
-if (this.state !== 'endReview') return;
-this.sound.click();
-this.ui.showOverlay('endOverlay', false);
-if (this.isMatchEndNow) { this.finishMatch(); return; }
- this.hammer = this.pendingNextHammer;
-this.endIndex++;
-this.stones = [];
-this.thrown = [0, 0];
-this.currentTeam = 1 - this.hammer;
-const extra = this.endIndex >= this.cfg.ends;
-this.ui.addFeed((extra ? '加赛局开始' : '第 ' + (this.endIndex + 1) + ' 局开始') + '，后手：' + C.TEAM_NAMES[this.hammer] + '。', 'good');
-this.ui.toast((extra ? '加赛局' : '第 ' + (this.endIndex + 1) + ' 局') + ' · ' + C.TEAM_NAMES[this.hammer] + ' 后手', null, 2000);
-this.beginTurn();
-}
- finishMatch() {
-this.clearScheduled();
-this.state = 'matchOver';
-this.charging = false;
-this.renderSweepIds.clear();
-this.sound.updateMotion(0, false);
-const playerWon = this.totals[0] > this.totals[1];
-if (playerWon) { this.sound.fanfare(); this.renderer.launchConfetti(); }
-else this.sound.score(false);
-this.ui.addFeed('比赛结束！最终比分 红队 ' + this.totals[0] + ' : ' + this.totals[1] + ' 黄队。', playerWon ? 'good' : 'yellow');
-this.ui.showMatchOver({
-playerWon, totRed: this.totals[0], totYellow: this.totals[1], endScores: this.endScores, scheduledEnds: this.cfg.ends, stats: this.stats });
-}
- computePreview() {
-this.previewDirty = false;
-const res = P.simulate(this.stones, {
-team: C.TEAM_PLAYER, num: this.thrown[0] + 1, angle: this.aimAngle, power: this.power, spin: this.spin, id: -50 }, { dt: C.DT, maxTime: 40, recordPath: true, sampleStep: 3 });
- const path = res.path || [];
-let hitIndex = -1;
-for (let i = 0; i < path.length; i++) {
-if (path[i].post) { hitIndex = i; break; }
-}
-this.renderer.preview = {
-path, hitIndex, hogged: res.hogged, outOfPlay: !res.thrown.active && !res.hogged, collides: res.hitTime >= 0, firstHitId: res.firstHitId, releaseX: P.releaseXForAngle(this.aimAngle) };
-const endPt = path.length ? path[path.length - 1] : { x: 0, y: C.RELEASE_Y };
-const landText = res.hogged ? '未过掷线' : res.outOfPlay ? '出界' : (endPt.y < 0 ? '-' : '+') + Math.abs(endPt.y).toFixed(2) + ' m';
-this.ui.setTelemetry((this.aimAngle * 180) / Math.PI, endPt.x - P.releaseXForAngle(this.aimAngle), landText);
-}
- update(dtReal) {
-this.input.update(dtReal);
+  /* ---------------- FGZ 校验 ---------------- */
+  function checkFGZ(before) {
+    if (G.thrownCount > C.FGZ_STONES) return; // 前5壶受保护
+    for (const prev of before) {
+      if (prev.team !== G.throwTeam && P.inFGZ(prev)) {
+        const now = G.stones.find(s => s.id === prev.id);
+        if (!now || !now.active) {
+          // 违例：恢复被击出的防守壶，移除投掷壶
+          if (now) { now.x = prev.x; now.y = prev.y; now.vx = now.vy = 0; now.active = true; now.moving = false; }
+          else G.stones.push(Object.assign({}, prev, { vx: 0, vy: 0, moving: false }));
+          if (G.thrownStone) G.thrownStone.active = false;
+          window.UI.banner('⚠ FGZ 违例：前 5 壶不得击落对手防守壶！', 2600);
+          return;
+        }
+      }
+    }
+  }
 
-// Timers (real time): decrement, extract due callbacks, then run them safely
-      const due = [];
-for (let i = this.timers.length - 1; i >= 0; i--) {
-const t = this.timers[i];
-t.t -= dtReal;
-if (t.t <= 0) due.push(t.fn);
-}
-this.timers = this.timers.filter((t) => t.t > 0);
-for (let i = due.length - 1; i >= 0; i--) due[i]();
+  /* ---------------- 回合推进 ---------------- */
+  function nextTurn() {
+    G.thrownStone = null;
+    window.Audio2.stopSlide();
+    if (G.thrownCount >= C.STONES_PER_TEAM * 2) { settleEnd(); return; }
+    // 非后手队先投，双方交替
+    G.throwTeam = (G.thrownCount % 2 === 0) ? (1 - G.hammer) : G.hammer;
+    window.UI.updateScoreboard(G.names, G.totals, G.scores, G.endNum - 1, G.hammer);
 
-// Charge power meter
-      if (this.charging && this.state === 'aiming') {
-this.chargeT += dtReal;
-const ph = (this.chargeT * 0.85) % 2;
-const p = ph <= 1 ? 0.05 + 0.95 * ph : 1.0 - 0.95 * (ph - 1);
-this.setPower(p);
-}
+    const isAI = G.demo || G.throwTeam === 1;
+    if (isAI) {
+      G.phase = 'ai-think';
+      const delay = G.demo ? 350 : 900;
+      setTimeout(() => {
+        if (G.phase !== 'ai-think') return;
+        const hammerLast = G.thrownCount === C.STONES_PER_TEAM * 2 - 1 && G.throwTeam === G.hammer;
+        const shot = window.AI.chooseShot(G.stones, G.throwTeam, hammerLast, G.aiSamples);
+        executeThrow(G.throwTeam, shot);
+      }, delay);
+    } else {
+      G.phase = 'aim';
+      window.Input.resetCurl();
+      window.UI.banner('你的回合 — 移动鼠标瞄准，按住左键蓄力', 2200);
+    }
+  }
 
-// Preview refresh (throttled)
-      if (this.state === 'aiming' && this.previewDirty) {
-this.previewCooldown -= dtReal;
-if (this.previewCooldown <= 0) {
-this.computePreview();
-this.previewCooldown = 0.05;
-}
-}
+  /* ---------------- 局结算 ---------------- */
+  function settleEnd() {
+    const r = P.scoreEnd(G.stones);
+    if (AUTOTEST) {
+      (window.__TEST.ends = window.__TEST.ends || []).push({
+        end: G.endNum, score: { team: r.team, points: r.points },
+        stones: G.stones.map(s => ({ t: s.team, x: +s.x.toFixed(2), y: +s.y.toFixed(2), a: s.active })),
+      });
+      document.body.setAttribute('data-test', JSON.stringify(window.__TEST.ends));
+    }
+    if (r.team === null) {
+      G.scores[0][G.endNum - 1] = 0; G.scores[1][G.endNum - 1] = 0;
+    } else {
+      G.scores[r.team][G.endNum - 1] = r.points;
+      G.scores[1 - r.team][G.endNum - 1] = 0;
+      G.totals[r.team] += r.points;
+      G.hammer = 1 - r.team; // 未得分方获得后手
+    }
+    window.UI.updateScoreboard(G.names, G.totals, G.scores, G.endNum - 1, G.hammer);
+    window.Audio2.cheer(false);
+    G.phase = 'settle';
+    window.Renderer.setCamera('house');
 
-// Sliding simulation
-      let maxSpeed = 0;
-this.renderSweepIds.clear();
-this.sweepActiveNow = false;
- if (this.state === 'sliding') {
-const scaledDt = dtReal * this.timeScale;
-if (this.phase === 'delivery' && this.push) {
-const push = this.push;
-push.u += scaledDt / push.T;
-const u = Math.min(1, push.u);
-const s = push.L * ((1 - push.k) * u + push.k * u * u);
-push.stone.x = push.dirX * s;
-push.stone.y = C.HACK_Y + push.dirY * s;
-push.stone.rotAngle += push.stone.spin * dtReal * 3;
-if (push.u >= 1) {
-push.stone.x = push.dirX * push.L;
-push.stone.y = C.HACK_Y + push.dirY * push.L;
-push.stone.vx = push.vxFinal;
-push.stone.vy = push.vyFinal;
-this.phase = 'coast';
-this.settleTimer = 0;
-}
-maxSpeed = this.push && this.phase === 'delivery' ? Math.hypot(push.vxFinal, push.vyFinal) : 0;
-} else if (this.phase === 'coast') {
-this.acc = (this.acc || 0) + scaledDt;
-let steps = 0;
-while (this.acc >= C.DT && steps < 40) {
-this.updateSweepForSubstep();
-this.subEvents.length = 0;
-P.stepStones(this.stones, C.DT, { sweepSet: this.stepSweepSet, events: this.subEvents });
-if (this.subEvents.length) this.processEvents(this.subEvents);
-this.acc -= C.DT;
-steps++;
-}
-if (steps >= 40) this.acc = 0;
+    const detail = r.team === null
+      ? '空局 — 双方均未得分，后手保留。'
+      : `${G.names[r.team]} 本局得 <b>${r.points}</b> 分 · 后手转换给 ${G.names[G.hammer]}`;
+    const isFinal = G.endNum >= G.totalEnds;
 
-// Update visual sweep state from final substep
-          const sweeping = this.updateSweepForSubstep();
-if (sweeping) {
-for (const id of this.stepSweepSet) this.renderSweepIds.add(id);
-}
-this.sweepActiveNow = this.renderSweepIds.size > 0;
- if (this.sweepActiveNow) {
-this.sprayTimer -= scaledDt;
-if (this.sprayTimer <= 0) {
-this.sprayTimer = 0.05;
-for (const st of this.stones) {
-if (this.renderSweepIds.has(st.id) && (st.vx !== 0 || st.vy !== 0)) {
-this.renderer.spawnSweepSpray(st.x, st.y);
-}
-}
-}
-}
- for (const st of this.stones) {
-if (st.active === false) continue;
-const sp = Math.hypot(st.vx, st.vy);
-if (sp > maxSpeed) maxSpeed = sp;
-}
- if (P.allStopped(this.stones)) {
-this.settleTimer += dtReal * Math.min(2, this.timeScale);
-if (this.settleTimer >= 0.5) this.finishThrow();
-} else {
-this.settleTimer = 0;
-}
-}
-}
+    if (AUTOTEST) { isFinal ? finishMatch() : nextEnd(); return; }
 
-// Update live measure & HUD info at ~15Hz
-      this.hudTimer -= dtReal;
-if (this.hudTimer <= 0) {
-this.hudTimer = 0.07;
-this.endEval = S.evaluateEnd(this.stones);
-this.measure = S.liveMeasure(this.stones);
-this.ui.updateMeasure(this.measure, this.endEval);
-if (this.state !== 'menu') this.ui.updateFgz(this);
-this.ui.setSweeping(this.sweepActiveNow && this.activeShotTeam === 0);
-}
- const soundSweep = this.sweepActiveNow || (this.activeShotTeam === 1 && this.renderSweepIds.size > 0);
-this.sound.updateMotion(this.state === 'sliding' ? maxSpeed : 0, this.state === 'sliding' && soundSweep);
-}
- buildViewModel(timeSec) {
-const endEval = this.endEval || S.evaluateEnd(this.stones);
-return {
-stones: this.stones, endReview: this.state === 'endReview' || this.state === 'matchOver', matchOver: this.state === 'matchOver', focusStone: this.stones.find((s) => s.id === this.activeShotId) || null, fgzActive: this.state !== 'menu' && (this.thrown[0] + this.thrown[1]) < this.fgzLimit, scoringSet: new Set(endEval.scoringIds), endEval, measure: this.measure || S.liveMeasure(this.stones), aiming: this.state === 'aiming', aimAngle: this.aimAngle, aimPoint: this.aimPoint, showPreview: this.showPreview, activeShotId: this.activeShotId, phase: this.phase, sweepIds: this.renderSweepIds };
-}
- loop(now) {
-const dtReal = Math.min(0.05, Math.max(0.001, (now - this.lastFrame) / 1000));
-this.lastFrame = now;
-const timeSec = now / 1000;
-this.update(dtReal);
-this.renderer.render(this.buildViewModel(timeSec), dtReal, timeSec);
-this.raf = requestAnimationFrame((t) => this.loop(t));
-}
-}
- window.addEventListener('DOMContentLoaded', () => {
-window.__curlingGame = new Game();
-});
+    setTimeout(() => {
+      if (isFinal) { finishMatch(); return; }
+      window.UI.showSettle(
+        `第 ${G.endNum} 局结束`,
+        `<span style="color:#d63a2f">${G.totals[0]}</span> : <span style="color:#e8b61a">${G.totals[1]}</span>`,
+        detail, false,
+        act => { if (act === 'menu') backToMenu(); else if (act === 'restart') restart(); else nextEnd(); }
+      );
+    }, 1400);
+  }
+
+  function nextEnd() {
+    G.endNum++;
+    G.stones = []; G.thrownCount = 0; G.thrownStone = null;
+    window.UI.hideSettle();
+    window.UI.banner(`第 ${G.endNum} 局 · ${G.names[1 - G.hammer]} 先手`, 2000);
+    nextTurn();
+  }
+
+  function finishMatch() {
+    G.phase = 'final';
+    const win = G.totals[0] === G.totals[1] ? -1 : (G.totals[0] > G.totals[1] ? 0 : 1);
+    const title = win === -1 ? '平局！' : (win === 0 ? '胜利！' : '惜败');
+    if (!AUTOTEST) {
+      window.Audio2.cheer(true);
+      window.UI.victory(win === 0 ? 'VICTORY!' : win === 1 ? 'DEFEAT' : 'DRAW',
+        win === 0 ? '#ffd34d' : '#cfe0ee');
+    }
+    const perEnd = G.scores[0].map((s, i) => `第${i + 1}局 ${s}-${G.scores[1][i]}`).join(' · ');
+    const detailHtml = `${perEnd}<br>总比分 <b>${G.totals[0]} : ${G.totals[1]}</b>`;
+    setTimeout(() => {
+      window.UI.showSettle(`全场比赛结束 — ${title}`,
+        `<span style="color:#d63a2f">${G.totals[0]}</span> : <span style="color:#e8b61a">${G.totals[1]}</span>`,
+        detailHtml, true,
+        act => { if (act === 'menu') backToMenu(); else restart(); });
+      if (AUTOTEST) {
+        window.__TEST.result = {
+          totals: G.totals.slice(), scores: G.scores.map(a => a.slice()),
+          errors: window.__TEST.errors, stonesThrown: G.totalEnds * C.STONES_PER_TEAM * 2,
+        };
+        document.title = window.__TEST.errors.length ? 'TEST:FAIL' : 'TEST:PASS';
+      }
+    }, AUTOTEST ? 100 : 3700);
+  }
+
+  function backToMenu() {
+    G.phase = 'menu';
+    window.UI.hideSettle();
+    window.UI.showGameUI(false);
+    window.UI.showMenu(true);
+    window.Audio2.stopSlide();
+  }
+  function restart() {
+    window.UI.hideSettle();
+    startMatch(G.totalEnds, G.aiSamples, G.demo);
+  }
+
+  /* ---------------- 开局 ---------------- */
+  function startMatch(ends, aiSamples, demo) {
+    G.totalEnds = ends; G.aiSamples = aiSamples; G.demo = demo;
+    G.endNum = 1; G.stones = []; G.thrownCount = 0;
+    G.hammer = 0; G.scores = [[], []]; G.totals = [0, 0];
+    G.names = demo ? ['红队 CPU-1', '黄队 CPU-2'] : ['红队 YOU', '黄队 CPU'];
+    G.timeScale = AUTOTEST ? 12 : demo ? 5 : 1;
+    G.bursts = AUTOTEST ? 8 : demo ? 4 : 1;
+    G.camOverride = null;
+    window.UI.showMenu(false);
+    window.UI.showGameUI(true);
+    window.UI.hint(demo
+      ? '<b>观战模式</b>：AI 对 AI 表演赛 · C 切镜头 · M 静音 · R 重开'
+      : '<b>瞄准</b>：鼠标 · <b>蓄力</b>：按住左键 · <b>旋转</b>：A/D 或滚轮 · 投出后按住空格/左键<b>扫冰</b>');
+    window.Audio2.startCrowd();
+    window.UI.updateScoreboard(G.names, G.totals, G.scores, 0, G.hammer);
+    window.UI.banner(`比赛开始 · 共 ${ends} 局 · ${G.names[0]} 握有后手`, 2400);
+    setTimeout(nextTurn, demo ? 600 : 1600);
+  }
+
+  /* ---------------- 主循环 ---------------- */
+  let lastT = 0, sweepSndT = 0, lastBeat = 0;
+  function loop() {
+    // 单一时钟：rAF 时间戳与 performance.now() 在无头/虚拟时间下会打架，统一用后者
+    const t = performance.now();
+    lastFrameAt = t;
+    const dt = Math.min(0.05, Math.max(0.0001, (t - lastT) / 1000)) * G.timeScale;
+    lastT = t;
+
+    if (G.phase === 'aim' || G.phase === 'charging') {
+      if (!G.poseLock) {
+        const st = window.Input.state;
+        const power = st.charging
+          ? Math.min(1, Math.max(0, ((performance.now() - st.chargeStart) / 1000 - 0.25) / 1.55)) : 0;
+        G.aiming = computeAim(power);
+        window.UI.powerBar(st.charging, power);
+        window.UI.curlInd(st.curl);
+        // 预测弧线（节流 60ms）
+        if (t - G.lastTrajCalc > 60) {
+          G.lastTrajCalc = t;
+          const r = P.simulate(G.aiming, G.stones, G.throwTeam);
+          G.trajectory = r.path;
+        }
+      }
+    }
+
+    if (G.phase === 'throwing') {
+      // 扫冰：仅己方壶可扫
+      const st = window.Input.state;
+      G.sweeping = !G.demo && G.throwTeam === 0 && (st.sweeping || st.keys['Space']) &&
+        !!G.thrownStone && G.thrownStone.active && G.thrownStone.moving;
+      if (G.demo || G.throwTeam === 1) G.sweeping = false; // AI 不扫冰（难度已在采样中体现）
+      const before = G.thrownCount <= C.FGZ_STONES ? P.cloneStones(G.stones) : null;
+      // 自测/观战模式下一帧多步推进，保证精度不受帧率影响
+      const bursts = G.bursts || 1;
+      let r = { hits: [], anyMoving: true };
+      for (let b = 0; b < bursts; b++) {
+        const rr = P.step({ stones: G.stones, sweeping: G.sweeping }, dt);
+        r.hits.push(...rr.hits); r.anyMoving = rr.anyMoving;
+      }
+      for (const h of r.hits) {
+        window.Audio2.hit(h.impact);
+        window.Renderer.spawnHit(h.x, h.y, h.impact);
+      }
+      if (G.sweeping && G.thrownStone) {
+        window.Renderer.spawnSweep(G.thrownStone.x, G.thrownStone.y);
+        if (t - sweepSndT > 130) { sweepSndT = t; window.Audio2.sweep(); }
+      }
+      if (G.thrownStone) window.Audio2.setSlide(Math.hypot(G.thrownStone.vx, G.thrownStone.vy));
+      if (!r.anyMoving) {
+        if (before) checkFGZ(before);
+        setTimeout(nextTurn, G.demo ? 250 : 700);
+        G.phase = 'between';
+      }
+    }
+
+    window.Renderer.updateParticles(dt);
+    updateCamera();
+    if (AUTOTEST && G.phase !== 'final' && t - lastBeat > 1000) {
+      lastBeat = t;
+      document.title = `T:${G.thrownCount} E:${G.endNum} P:${G.phase} ERR:${window.__TEST.errors.length}`;
+    }
+    if (G.phase !== 'menu') {
+      window.Renderer.draw({
+        stones: G.stones, trajectory: G.trajectory, aiming: G.aiming,
+        throwTeam: G.throwTeam, endNum: G.endNum, totalEnds: G.totalEnds,
+        shotNum: Math.min(G.thrownCount + 1, 8), hammerTeam: G.hammer,
+      });
+    }
+    rafId = requestAnimationFrame(loop);
+  }
+
+  /* rAF 看门狗：无头浏览器 / 后台标签页冻结 rAF 时用定时器续命 */
+  let rafId = 0, lastFrameAt = 0;
+  function watchdog() {
+    if (performance.now() - lastFrameAt > 250) {
+      cancelAnimationFrame(rafId); // 防止链式重复
+      loop();
+    }
+  }
+
+  /* ---------------- 装配 ---------------- */
+  function boot() {
+    const canvas = document.getElementById('game-canvas');
+    window.Renderer.init(canvas);
+    window.Input.init(canvas);
+    window.Input.state.onThrow = power => {
+      if (G.phase !== 'aim' && G.phase !== 'charging') return;
+      executeThrow(G.throwTeam, computeAim(power));
+    };
+    window.Input.state.onCamera = () => {
+      const order = [null, 'wide', 'house', 'follow'];
+      G.camOverride = order[(order.indexOf(G.camOverride) + 1) % order.length];
+      window.UI.banner('镜头：' + (G.camOverride === null ? '自动' :
+        G.camOverride === 'wide' ? '广角' : G.camOverride === 'house' ? '大本营' : '跟壶'), 1200);
+    };
+    window.Input.state.onMute = () => window.UI.banner(window.Audio2.toggleMute() ? '已静音' : '声音开启', 900);
+    window.Input.state.onRestart = () => { if (G.phase !== 'menu') restart(); };
+
+    document.getElementById('btn-play').onclick = () => {
+      startMatch(+document.getElementById('opt-ends').value,
+        +document.getElementById('opt-ai').value, false);
+    };
+    document.getElementById('btn-demo').onclick = () => {
+      startMatch(+document.getElementById('opt-ends').value,
+        +document.getElementById('opt-ai').value, true);
+    };
+
+    if (AUTOTEST) {
+      // 自测：AI 对 AI 快速跑完整场
+      window.__TEST.errors.length = 0;
+      startMatch(2, 24, true);
+    } else if (params.get('demo') === '1') {
+      // 观战演示（截图/试玩）
+      startMatch(4, 60, true);
+    } else if (params.get('pose') === 'victory') {
+      // 摆拍：终场胜利 + 结算
+      startMatch(4, 60, false);
+      setTimeout(() => {
+        G.totals = [7, 4]; G.scores = [[2, 0, 3, 2], [0, 3, 1, 0]]; G.endNum = 4;
+        window.UI.updateScoreboard(G.names, G.totals, G.scores, 3, 1);
+        window.Audio2.cheer(true);
+        window.UI.victory('VICTORY!', '#ffd34d');
+        setTimeout(() => window.UI.showSettle('全场比赛结束 — 胜利！',
+          '<span style="color:#d63a2f">7</span> : <span style="color:#e8b61a">4</span>',
+          '第1局 2-0 · 第2局 0-3 · 第3局 3-1 · 第4局 2-0<br>总比分 <b>7 : 4</b>', true, () => {}), 3600);
+        G.phase = 'final';
+      }, 1500);
+    } else if (params.get('pose') === 'aim') {
+      // 摆拍：玩家蓄力瞄准 + 预测弧线
+      startMatch(4, 60, false);
+      setTimeout(() => {
+        G.throwTeam = 0; G.phase = 'aim'; G.poseLock = true;
+        G.aiming = { angle: 0.10, power: 0.66, curl: 0.55 };
+        G.trajectory = P.simulate(G.aiming, G.stones, 0).path;
+        window.UI.powerBar(true, 0.66);
+        window.UI.curlInd(0.55);
+      }, 1800);
+    }
+    rafId = requestAnimationFrame(loop);
+    setInterval(watchdog, 250);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
 })();
